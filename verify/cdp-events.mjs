@@ -1,0 +1,10 @@
+import { connect } from './cdp.mjs';
+const p = await connect();
+console.log('dims:', await p.ev("JSON.stringify({iw:innerWidth,ih:innerHeight,vv:[visualViewport.width,visualViewport.height,visualViewport.scale,visualViewport.offsetTop],scrollY,docH:document.documentElement.scrollHeight})"));
+await p.ev("window.__log=[];['pointerdown','pointerup','click','touchstart','touchend'].forEach(t=>document.addEventListener(t,e=>window.__log.push(t+':'+(e.target.closest&&e.target.closest('[data-act]')?e.target.closest('[data-act]').dataset.act:e.target.tagName)+'@'+Math.round(e.clientX||0)+','+Math.round(e.clientY||0)),true))");
+await p.tap(1053, 190.8, 60);
+await p.sleep(400);
+console.log('events:', await p.ev("JSON.stringify(window.__log)"));
+console.log('sheets:', await p.ev("JSON.stringify([...document.querySelectorAll('.sheet')].map(s=>s.id+':'+s.hidden))"));
+console.log('viewport scale:', await p.ev("JSON.stringify({iw:innerWidth,ih:innerHeight,vv:[visualViewport.width,visualViewport.height,visualViewport.scale]})"));
+p.close();

@@ -1,0 +1,5 @@
+import { connect } from './cdp.mjs';
+const p = await connect();
+console.log(await p.ev("(()=>{const e=document.elementFromPoint(1053,190.8);const r=e.getBoundingClientRect();return JSON.stringify({tag:e.tagName,id:e.id,cls:e.className,pa:e.parentElement&&e.parentElement.className,rect:[r.left,r.top,r.width,r.height],inputbar:document.getElementById('inputbar').hidden,inputbarRect:(()=>{const b=document.getElementById('inputbar').getBoundingClientRect();return [b.left,b.top,b.width,b.height]})()})})()"));
+console.log('inputbar style:', await p.ev("(()=>{const b=document.getElementById('inputbar');const s=getComputedStyle(b);return JSON.stringify({pos:s.position,z:s.zIndex,disp:s.display,rect:[b.getBoundingClientRect().left,b.getBoundingClientRect().top,b.getBoundingClientRect().width,b.getBoundingClientRect().height]})})()"));
+p.close();

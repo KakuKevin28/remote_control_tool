@@ -1,0 +1,14 @@
+import { connect } from './cdp.mjs';
+const p = await connect();
+const hw = JSON.parse(await p.ev("JSON.stringify(window.__hw||[])"));
+const sent = JSON.parse(await p.ev("JSON.stringify(window.__sent||[])"));
+const types = {};
+const pt = {};
+const bsZero = [];
+hw.forEach(e => { types[e.t] = (types[e.t]||0)+1; pt[e.pt] = (pt[e.pt]||0)+1; if (e.t==='pointermove' && e.bs===0) bsZero.push(e); });
+console.log('total', hw.length, 'types', JSON.stringify(types), 'pt', JSON.stringify(pt));
+console.log('hover-moves(bs=0):', bsZero.length);
+console.log('first5', JSON.stringify(hw.slice(0,5)));
+console.log('last12', JSON.stringify(hw.slice(-12)));
+console.log('sent', sent.length, JSON.stringify(sent.slice(0,3)), JSON.stringify(sent.slice(-3)));
+p.close();

@@ -1,0 +1,18 @@
+import { connect } from './cdp.mjs';
+const p = await connect();
+await p.netStart();
+const rect = async (sel) => JSON.parse(await p.ev("(()=>{const e=document.querySelector(" + JSON.stringify(sel) + ");if(!e)return 'null';e.scrollIntoView({block:'center'});const r=e.getBoundingClientRect();return JSON.stringify({x:r.left+r.width/2,y:r.top+r.height/2,w:r.width,h:r.height,label:e.textContent.trim().slice(0,8),hov:document.elementFromPoint(r.left+r.width/2,r.top+r.height/2)===e})})()"));
+const modeBtn = await rect('#rail-mode');
+console.log('rail-mode:', JSON.stringify(modeBtn));
+await p.tap(modeBtn.x, modeBtn.y);
+await p.sleep(300);
+console.log('after tap mode:', await p.ev("JSON.stringify({on:[...document.querySelectorAll('[data-mode]')].map(b=>b.dataset.mode+':'+b.classList.contains('on')),overlayHidden:document.getElementById('pad-overlay').hidden,railLabel:document.getElementById('rail-mode').textContent.trim()})"));
+const n = p.inputReqs().length;
+const cv = JSON.parse(await p.ev("(()=>{const c=document.getElementById('screen-canvas').getBoundingClientRect();return JSON.stringify({x:c.left,y:c.top,w:c.width,h:c.height})})()"));
+const tx = cv.x + cv.w * 0.35, ty = cv.y + cv.h * 0.45;
+console.log('canvas rect:', JSON.stringify(cv), 'tap at', tx.toFixed(1), ty.toFixed(1));
+await p.tap(tx, ty, 80);
+await p.sleep(400);
+console.log('direct tap requests:', JSON.stringify(p.inputReqs().slice(n)));
+await p.shot('verify/tablet-03-direct.png');
+p.close();

@@ -1,0 +1,21 @@
+import { connect } from './cdp.mjs';
+const p = await connect();
+await p.netStart();
+await p.front();
+const enter = await p.ev("(function(){var b=document.querySelector('[data-act=\"fullscreen\"]');if(!b)return false;b.click();return true;})()");
+await p.sleep(1200);
+const rect = await p.ev("(function(){var b=document.querySelector('#screen-canvas').getBoundingClientRect();return {x:b.x,y:b.y,w:b.width,h:b.height,immersive:document.body.classList.contains('is-immersive')};})()");
+console.log('enter=' + enter + ' rect=' + JSON.stringify(rect));
+const cx = rect.x + rect.w / 2, cy = rect.y + rect.h / 2;
+await p.tap(cx, cy, 70);
+await p.sleep(700);
+const reqs = p.inputReqs();
+console.log('pad_requests=' + reqs.length);
+console.log('payloads=' + JSON.stringify(reqs.slice(0, 6)));
+// 拖一段，验证画面铺满后坐标依然准确
+await p.swipe(cx, cy, cx + rect.w * 0.2, cy + rect.h * 0.15, 10, 0);
+await p.sleep(700);
+const reqs2 = p.inputReqs().slice(reqs.length);
+console.log('drag_requests=' + reqs2.length);
+console.log('drag_first=' + JSON.stringify(reqs2[0]) + ' drag_last=' + JSON.stringify(reqs2[reqs2.length - 1]));
+p.close();

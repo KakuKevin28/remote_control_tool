@@ -1,0 +1,408 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="theme-color" content="#080A0F" />
+<meta name="color-scheme" content="dark" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="apple-mobile-web-app-title" content="掌上控制台" />
+<meta name="format-detection" content="telephone=no" />
+<title>掌上控制台 · Palm Console</title>
+<link rel="manifest" href="manifest.webmanifest" />
+<link rel="icon" href="icon-192.png" sizes="192x192" />
+<link rel="apple-touch-icon" href="icon-192.png" />
+<link rel="stylesheet" href="app.css" />
+</head>
+<body>
+<div class="app">
+
+  <!-- ============ 登录视图 ============ -->
+  <section class="view view-login" id="view-login" aria-label="登录">
+    <div class="login-top">
+      <div class="brand">
+        <div class="logo" aria-hidden="true">
+          <svg width="25" height="25" viewBox="0 0 24 24" fill="none">
+            <rect x="2.5" y="4" width="15" height="10.5" rx="2" stroke="#fff" stroke-width="1.7"/>
+            <path d="M7 18h6" stroke="#fff" stroke-width="1.7" stroke-linecap="round"/>
+            <rect x="14.5" y="12.5" width="7" height="8.5" rx="1.8" fill="#fff" fill-opacity=".92"/>
+          </svg>
+        </div>
+        <div>
+          <h2>掌上控制台</h2>
+          <p>Palm Console</p>
+        </div>
+      </div>
+      <div class="top-pill" id="login-status">
+        <span class="dot busy" id="login-dot"></span>
+        <span id="login-status-text">正在检测服务…</span>
+      </div>
+    </div>
+
+    <div class="login-center">
+      <div class="eyebrow">远程会话</div>
+      <h1>回到 <em>你的电脑</em></h1>
+      <div class="sub">
+        <span id="login-host">这台电脑</span><span class="sep"></span>
+        <span id="login-net">局域网</span><span class="sep"></span>
+        <span id="login-last">首次连接</span>
+      </div>
+
+      <form class="card" id="login-form" novalidate>
+        <div class="lab">
+          <label for="login-password">访问口令</label>
+          <span class="lab-note">只保存在电脑本机</span>
+        </div>
+        <div class="input">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <rect x="4" y="10" width="16" height="10" rx="2.5" stroke="#8A93A6" stroke-width="1.7"/>
+            <path d="M8 10V7.5a4 4 0 1 1 8 0V10" stroke="#8A93A6" stroke-width="1.7"/>
+          </svg>
+          <input class="field" id="login-password" name="password" type="password" placeholder="输入访问口令"
+                 autocomplete="current-password" enterkeyhint="go" spellcheck="false" />
+          <button class="eye" id="login-eye" type="button" aria-label="显示口令" aria-pressed="false">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M1.8 12S5.6 5.5 12 5.5 22.2 12 22.2 12 18.4 18.5 12 18.5 1.8 12 1.8 12Z" stroke="#8A93A6" stroke-width="1.6"/>
+              <circle cx="12" cy="12" r="3.1" stroke="#8A93A6" stroke-width="1.6"/>
+            </svg>
+          </button>
+        </div>
+
+        <div class="row">
+          <label class="chk" for="login-remember">
+            <input id="login-remember" type="checkbox" checked />
+            <span class="box" aria-hidden="true">
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="none"><path d="M4 12.5 9.3 18 20 6.5" stroke="#fff" stroke-width="3.1" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </span>
+            <span>记住这台电脑</span>
+          </label>
+          <span class="row-note">勾选后 30 天免口令</span>
+        </div>
+
+        <p class="form-error" id="login-error" role="alert" hidden></p>
+
+        <button class="btn" id="login-submit" type="submit">
+          <span id="login-submit-text">连接电脑</span>
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 12h15M13 6l6 6-6 6" stroke="#fff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+
+        <p class="hint" id="login-hint">口令用 scrypt 哈希存在本机 <code>config.json</code>；首次使用先运行 <code>scripts\install.ps1</code> 生成。</p>
+      </form>
+    </div>
+
+    <div class="login-foot">
+      <div class="pill"><span class="k busy" id="foot-svc-dot"></span> 服务 <b id="foot-svc">检测中</b></div>
+      <div class="pill"><span class="k"></span> 地址 <b id="foot-addr">—</b></div>
+      <div class="pill"><span class="k"></span> 画面 <b id="foot-frame">自适应清晰度</b></div>
+    </div>
+  </section>
+
+  <!-- ============ 控制台视图 ============ -->
+  <section class="view view-console" id="view-console" hidden aria-label="控制台">
+    <header class="hdr">
+      <div class="who">
+        <span class="live" id="hdr-live" aria-hidden="true"></span>
+        <div class="who-txt">
+          <div class="name" id="hdr-name">这台电脑</div>
+          <div class="meta" id="hdr-meta">正在连接…</div>
+        </div>
+      </div>
+      <div class="hdr-r">
+        <div class="batt" id="batt" title="电脑电量">
+          <span class="cell"><i id="batt-fill"></i></span><span id="batt-pct">—</span>
+        </div>
+        <button class="ibtn" type="button" data-act="more" aria-label="更多设置">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="3.2" stroke="#B9C2D4" stroke-width="1.7"/><path d="M12 2.6v2.6M12 18.8v2.6M2.6 12h2.6M18.8 12h2.6M5.4 5.4l1.8 1.8M16.8 16.8l1.8 1.8M18.6 5.4l-1.8 1.8M7.2 16.8l-1.8 1.8" stroke="#B9C2D4" stroke-width="1.6" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="notice" id="lan-tip" hidden>
+      <span class="notice-dot" aria-hidden="true"></span>
+      <span class="notice-text">局域网直连更快</span>
+      <button class="notice-btn" type="button" id="lan-switch">一键切换</button>
+      <button class="notice-x" type="button" id="lan-close" aria-label="关闭提示">×</button>
+    </div>
+
+    <main class="stage">
+      <section class="screen" id="screen" aria-label="电脑画面">
+        <div class="screen-fit">
+          <canvas id="screen-canvas" width="1920" height="1080"></canvas>
+        </div>
+
+        <div class="screen-skeleton" id="screen-skeleton" aria-hidden="true">
+          <span class="spinner"></span><span>正在获取画面…</span>
+        </div>
+
+        <div class="screen-cover" id="screen-cover" hidden>
+          <div class="cover-card" role="status">
+            <span class="cover-dot" id="cover-dot"></span>
+            <div class="cover-title" id="cover-title">正在连接…</div>
+            <p class="cover-desc" id="cover-desc"></p>
+            <button class="btn small" type="button" id="cover-retry">立即重试</button>
+          </div>
+        </div>
+
+        <div class="ov ov-tl"><span class="rec" id="live-rec"></span><span>实时画面</span></div>
+        <div class="ov ov-tr" id="ov-quality">JPEG q72 · 等待画面</div>
+        <div class="ov ov-bl" id="ov-focus"><span class="ov-sep" aria-hidden="true"></span><span id="ov-focus-text">—</span></div>
+        <div class="ov ov-br zoom">
+          <button class="zoom-btn" type="button" id="zoom-out" aria-label="缩小画面">−</button>
+          <span class="zoom-label" id="zoom-label">100%</span>
+          <button class="zoom-btn" type="button" id="zoom-in" aria-label="放大画面">＋</button>
+        </div>
+
+        <div class="pad-overlay" id="pad-overlay" hidden>
+          <span class="tag">TOUCHPAD</span>
+          <div class="po-body">
+            <div class="h1">在此滑动，移动光标</div>
+            <div class="h2">轻点 左键 · 双指滑动 滚动 · 长按 拖拽</div>
+          </div>
+        </div>
+      </section>
+
+      <div class="focused" id="focused">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="2.8" y="4.2" width="18.4" height="15.6" rx="2.4" stroke="currentColor" stroke-width="1.8"/><path d="M2.8 9h18.4" stroke="currentColor" stroke-width="1.8"/></svg>
+        <span class="focused-label">前台</span>
+        <b id="focused-title">—</b>
+      </div>
+
+      <section class="pad" id="pad" aria-label="触控板">
+        <div class="pad-head">
+          <div class="pad-title"><span class="tick"></span><span id="pad-title-text">触控板区域</span></div>
+          <div class="seg" id="mode-seg" role="group" aria-label="操作模式">
+            <button type="button" data-mode="pad" class="on" aria-pressed="true">触控板</button>
+            <button type="button" data-mode="direct" aria-pressed="false">直点</button>
+          </div>
+        </div>
+
+        <div class="chips" id="chips" role="toolbar" aria-label="常用按键">
+          <button class="chip" type="button" data-key="27">Esc</button>
+          <button class="chip" type="button" data-key="9">Tab</button>
+          <button class="chip fn" type="button" data-mod="17" aria-pressed="false">Ctrl</button>
+          <button class="chip fn" type="button" data-mod="18" aria-pressed="false">Alt</button>
+          <button class="chip fn" type="button" data-mod="91" aria-pressed="false">Win</button>
+          <div class="chip arrows" role="group" aria-label="方向键">
+            <button type="button" data-key="37" aria-label="左方向键">←</button>
+            <button type="button" data-key="38" aria-label="上方向键">↑</button>
+            <button type="button" data-key="40" aria-label="下方向键">↓</button>
+            <button type="button" data-key="39" aria-label="右方向键">→</button>
+          </div>
+          <button class="chip" type="button" data-key="13">Enter</button>
+          <button class="chip" type="button" data-key="8">⌫</button>
+          <button class="chip" type="button" data-key="46">Del</button>
+        </div>
+
+        <div class="pad-surface" id="pad-surface">
+          <div class="tag">TOUCHPAD</div>
+          <div class="h1" id="pad-h1">在此滑动，移动电脑鼠标</div>
+          <div class="h2" id="pad-h2">轻点 左键 · 双指轻点 右键 · 双指滑动 滚动 · 长按 拖拽</div>
+        </div>
+      </section>
+
+      <aside class="rail" id="rail" aria-label="操作栏">
+        <button class="ri" type="button" data-act="keys">
+          <svg width="23" height="23" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="2.2" y="6" width="19.6" height="12" rx="2.4" stroke="currentColor" stroke-width="1.7"/><path d="M6 10h1.4M9.4 10h1.4M12.8 10h1.4M16.2 10h1.4M6 13.4h1.4M9.4 13.4h1.4M12.8 13.4h1.4M16.2 13.4h1.4M8 16h8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+          键盘
+        </button>
+        <button class="ri" type="button" data-act="shortcuts">
+          <svg width="23" height="23" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="3" y="3.6" width="7.4" height="7.4" rx="1.8" stroke="currentColor" stroke-width="1.7"/><rect x="13.6" y="3.6" width="7.4" height="7.4" rx="1.8" stroke="currentColor" stroke-width="1.7"/><rect x="3" y="13.6" width="7.4" height="7.4" rx="1.8" stroke="currentColor" stroke-width="1.7"/><rect x="13.6" y="13.6" width="7.4" height="7.4" rx="1.8" stroke="currentColor" stroke-width="1.7"/></svg>
+          快捷键
+        </button>
+        <button class="ri" type="button" data-act="fullscreen">
+          <svg width="23" height="23" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M3.4 8.6V3.4h5.2M20.6 8.6V3.4h-5.2M3.4 15.4v5.2h5.2M20.6 15.4v5.2h-5.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          全屏
+        </button>
+        <div class="rsep" aria-hidden="true"></div>
+        <button class="ri" type="button" data-act="mode" id="rail-mode" aria-pressed="false">
+          <span class="k" aria-hidden="true"><i class="on"></i><i class="on"></i><i></i></span>
+          触控板
+        </button>
+        <button class="ri" type="button" data-act="more">
+          <svg width="23" height="23" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="3.2" stroke="currentColor" stroke-width="1.7"/><path d="M12 2.6v2.6M12 18.8v2.6M2.6 12h2.6M18.8 12h2.6M5.4 5.4l1.8 1.8M16.8 16.8l1.8 1.8M18.6 5.4l-1.8 1.8M7.2 16.8l-1.8 1.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+          设置
+        </button>
+        <div class="grow" aria-hidden="true"></div>
+        <div class="rsep" aria-hidden="true"></div>
+        <button class="ri dg" type="button" data-act="power">
+          <svg width="23" height="23" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3.4v8.2" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><path d="M7.2 6.6a7.6 7.6 0 1 0 9.6 0" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>
+          电源
+        </button>
+        <div class="rail-foot" aria-hidden="true">PALM<br />CONSOLE</div>
+      </aside>
+    </main>
+
+    <nav class="bar" id="bar" aria-label="工具栏">
+      <button class="bi" type="button" data-act="keys">
+        <svg width="23" height="23" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="2.2" y="6" width="19.6" height="12" rx="2.4" stroke="currentColor" stroke-width="1.7"/><path d="M6 10h1.4M9.4 10h1.4M12.8 10h1.4M16.2 10h1.4M6 13.4h1.4M9.4 13.4h1.4M12.8 13.4h1.4M16.2 13.4h1.4M8 16h8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+        <span>键盘</span>
+      </button>
+      <button class="bi" type="button" data-act="shortcuts">
+        <svg width="23" height="23" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="3" y="3.6" width="7.4" height="7.4" rx="1.8" stroke="currentColor" stroke-width="1.7"/><rect x="13.6" y="3.6" width="7.4" height="7.4" rx="1.8" stroke="currentColor" stroke-width="1.7"/><rect x="3" y="13.6" width="7.4" height="7.4" rx="1.8" stroke="currentColor" stroke-width="1.7"/><rect x="13.6" y="13.6" width="7.4" height="7.4" rx="1.8" stroke="currentColor" stroke-width="1.7"/></svg>
+        <span>快捷键</span>
+      </button>
+      <button class="bi" type="button" data-act="fullscreen">
+        <svg width="23" height="23" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M3.4 8.6V3.4h5.2M20.6 8.6V3.4h-5.2M3.4 15.4v5.2h5.2M20.6 15.4v5.2h-5.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <span>全屏</span>
+      </button>
+      <div class="sep" aria-hidden="true"></div>
+      <button class="bi dg" type="button" data-act="power">
+        <svg width="23" height="23" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3.4v8.2" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><path d="M7.2 6.6a7.6 7.6 0 1 0 9.6 0" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>
+        <span>电源</span>
+      </button>
+      <button class="bi" type="button" data-act="more">
+        <svg width="23" height="23" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="5.4" cy="12" r="1.7" fill="currentColor"/><circle cx="12" cy="12" r="1.7" fill="currentColor"/><circle cx="18.6" cy="12" r="1.7" fill="currentColor"/></svg>
+        <span>更多</span>
+      </button>
+    </nav>
+    <div class="fs-tools" id="fs-tools" hidden>
+            <button class="fs-btn" id="fs-keys" type="button" data-act="keys">键盘</button>
+            <button class="fs-btn" id="fs-power" type="button" data-act="power">电源</button>
+            <button class="fs-btn fs-exit" id="fs-exit" type="button">退出全屏</button>
+          </div>
+  </section>
+</div>
+
+<!-- ============ 输入条（中文/emoji） ============ -->
+<div class="inputbar" id="inputbar" hidden>
+  <div class="inputbar-inner">
+    <textarea id="ime-input" rows="1" placeholder="在这里输入中文或 emoji" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="文本输入"></textarea>
+    <button class="inputbar-x" type="button" id="ime-close">收起</button>
+  </div>
+  <p class="inputbar-hint">输入法组字时不发送，选字上屏后整段送出；英文与 emoji 逐字送出。</p>
+</div>
+
+<!-- ============ 快捷键面板 ============ -->
+<div class="sheet" id="sheet-keys" hidden>
+  <div class="sheet-backdrop" data-close></div>
+  <div class="sheet-panel" role="dialog" aria-modal="true" aria-labelledby="keys-title">
+    <div class="sheet-head">
+      <h3 id="keys-title">快捷键</h3>
+      <button class="sheet-x" type="button" data-close aria-label="关闭">×</button>
+    </div>
+    <p class="group-hint">点一下立即发送组合键；Ctrl / Alt / Win 也可在键条上点亮后与下一个键组合。</p>
+    <div class="combo-grid" id="combo-grid">
+      <button type="button" data-combo="17,67">复制 <span>Ctrl C</span></button>
+      <button type="button" data-combo="17,86">粘贴 <span>Ctrl V</span></button>
+      <button type="button" data-combo="17,88">剪切 <span>Ctrl X</span></button>
+      <button type="button" data-combo="17,90">撤销 <span>Ctrl Z</span></button>
+      <button type="button" data-combo="17,65">全选 <span>Ctrl A</span></button>
+      <button type="button" data-combo="17,83">保存 <span>Ctrl S</span></button>
+      <button type="button" data-combo="18,9">切换窗口 <span>Alt Tab</span></button>
+      <button type="button" data-combo="18,115">关闭窗口 <span>Alt F4</span></button>
+      <button type="button" data-combo="91,68">显示桌面 <span>Win D</span></button>
+      <button type="button" data-combo="91,69">资源管理器 <span>Win E</span></button>
+      <button type="button" data-combo="91,76">锁屏 <span>Win L</span></button>
+      <button type="button" data-combo="17,16,27">任务管理器 <span>Ctrl Shift Esc</span></button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ 电源面板 ============ -->
+<div class="sheet" id="sheet-power" hidden>
+  <div class="sheet-backdrop" data-close></div>
+  <div class="sheet-panel" role="dialog" aria-modal="true" aria-labelledby="power-title">
+    <div class="sheet-head">
+      <h3 id="power-title">电源</h3>
+      <button class="sheet-x" type="button" data-close aria-label="关闭">×</button>
+    </div>
+    <div class="power-grid" id="power-grid">
+      <button type="button" class="power-item" data-power="lock">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="4" y="10" width="16" height="10" rx="2.5" stroke="currentColor" stroke-width="1.7"/><path d="M8 10V7.5a4 4 0 1 1 8 0V10" stroke="currentColor" stroke-width="1.7"/></svg>
+        <b>锁屏</b><span>立即锁定这台电脑</span>
+      </button>
+      <button type="button" class="power-item" data-power="sleep">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M20.4 14.6A8.6 8.6 0 0 1 9.4 3.6a8.8 8.8 0 1 0 11 11Z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>
+        <b>睡眠</b><span>60 秒后进入睡眠</span>
+      </button>
+      <button type="button" class="power-item" data-power="restart">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.4-5.7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M20 4v5h-5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <b>重启</b><span>60 秒后重新启动</span>
+      </button>
+      <button type="button" class="power-item danger" data-power="shutdown">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3.4v8.2" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><path d="M7.2 6.6a7.6 7.6 0 1 0 9.6 0" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>
+        <b>关机</b><span>60 秒后关闭电脑</span>
+      </button>
+    </div>
+    <p class="group-hint">关机、重启、睡眠都会先倒计时 60 秒，期间可以随时取消；锁屏立即执行、无法撤销。</p>
+  </div>
+</div>
+
+<!-- ============ 更多设置 ============ -->
+<div class="sheet" id="sheet-more" hidden>
+  <div class="sheet-backdrop" data-close></div>
+  <div class="sheet-panel" role="dialog" aria-modal="true" aria-labelledby="more-title">
+    <div class="sheet-head">
+      <h3 id="more-title">更多设置</h3>
+      <button class="sheet-x" type="button" data-close aria-label="关闭">×</button>
+    </div>
+
+    <div class="group">
+      <div class="group-title">画面档位</div>
+      <div class="seg wide" id="quality-seg" role="group" aria-label="画面档位">
+        <button type="button" data-quality="auto" aria-pressed="true" class="on">自动</button>
+        <button type="button" data-quality="smooth" aria-pressed="false">流畅</button>
+        <button type="button" data-quality="sharp" aria-pressed="false">清晰</button>
+        <button type="button" data-quality="ultra" aria-pressed="false">超清</button>
+      </div>
+      <p class="group-hint">自动按平板屏幕像素抓图（最高跟电脑桌面一致），画面卡了会自动降清晰度；超清固定抓 1920 宽，最费流量。</p>
+    </div>
+
+    <div class="group">
+      <div class="group-title">操作模式</div>
+      <div class="seg wide" id="mode-seg-2" role="group" aria-label="操作模式">
+        <button type="button" data-mode="pad" class="on" aria-pressed="true">触控板</button>
+        <button type="button" data-mode="direct" aria-pressed="false">直点</button>
+      </div>
+      <p class="group-hint">触控板用滑动移动光标；直点模式直接点画面，按住 1 秒拖拽。</p>
+    </div>
+
+    <div class="group">
+      <div class="group-title">连接状态</div>
+      <div class="kv"><span>地址</span><b id="more-origin">—</b></div>
+      <div class="kv"><span>延迟</span><b id="more-latency">—</b></div>
+      <div class="kv"><span>画面</span><b id="more-frame">—</b></div>
+      <div class="kv"><span>抓图</span><b id="more-capture">—</b></div>
+      <div class="kv"><span>电量</span><b id="more-battery">—</b></div>
+      <div class="kv"><span>观看人数</span><b id="more-viewers">—</b></div>
+      <div class="kv"><span>前台窗口</span><b id="more-focus">—</b></div>
+      <div class="kv"><span>本次连接</span><b id="more-uptime">—</b></div>
+    </div>
+
+    <div class="group">
+      <button class="btn ghost" type="button" id="more-reconnect">重新连接</button>
+      <button class="btn ghost danger-text" type="button" id="more-logout">退出登录</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ 二次确认 ============ -->
+<div class="modal" id="modal-confirm" hidden>
+  <div class="modal-backdrop" data-close></div>
+  <div class="modal-card" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-desc">
+    <h3 id="confirm-title">确认操作</h3>
+    <p id="confirm-desc"></p>
+    <div class="modal-actions">
+      <button class="btn ghost" type="button" data-close>取消</button>
+      <button class="btn danger" type="button" id="confirm-ok">确认</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ 电源倒计时 ============ -->
+<div class="pending" id="pending" hidden role="status">
+  <span class="pending-dot" aria-hidden="true"></span>
+  <span id="pending-text">关机将在 60 秒后执行</span>
+  <button class="pending-cancel" type="button" id="pending-cancel">取消</button>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+<noscript>
+  <p style="padding:24px;color:#E9EDF5;background:#080A0F;font-family:sans-serif">这个页面需要启用 JavaScript 才能显示电脑画面。</p>
+</noscript>
+
+<script src="app.js"></script>
+</body>
+</html>

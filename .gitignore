@@ -1,0 +1,38 @@
+# 依赖与构建产物
+node_modules/
+native/dist/
+native/**/bin/
+native/**/obj/
+*.user
+
+# 本机配置、日志与会话
+config.json
+data/
+*.log
+logs/
+
+# 安装状态（卸载脚本据此还原电源策略）
+scripts/.install-state.json
+
+# 工具产物
+.dsh-tool-vision/
+.DS_Store
+Thumbs.db
+# 本机浏览器资料、下载的 Android 工具链与真机验收产物
+/.edge-profile/
+/tools/
+/verify/*.png
+/verify/*.json
+
+# 含本机登录口令的真机验证脚本
+/verify/app-in-app.mjs
+/verify/cap-probe.mjs
+/verify/cdp-lan.mjs
+/verify/external-devices.mjs
+/verify/immersive-quality.mjs
+/verify/tablet-awake.mjs
+/verify/tablet-fps-steady.mjs
+/verify/tablet-fps2.mjs
+/verify/tablet-login-lan.mjs
+/verify/tablet-regress.mjs
+/verify/tablet-relogin.mjs

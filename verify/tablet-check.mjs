@@ -1,0 +1,11 @@
+import { connect } from './cdp.mjs';
+const p = await connect();
+const errs = [];
+await p.send('Runtime.enable');
+await p.send('Page.reload', { ignoreCache: true });
+await p.sleep(3500);
+const st = await p.ev("JSON.stringify({title:document.title,vis:document.visibilityState,view:(document.querySelector('#view-console')&&!document.querySelector('#view-console').hidden)?'console':'login',hdr:document.querySelector('#hdr-meta')&&document.querySelector('#hdr-meta').textContent,canvas:!!document.querySelector('#screen-canvas'),ready:(document.querySelector('#screen-canvas')||{}).width})");
+const evs = p.events.filter(e => e.method === 'Runtime.exceptionThrown' || (e.method === 'Runtime.consoleAPICalled' && e.params.type === 'error'));
+console.log(st);
+console.log('errors', JSON.stringify(evs.map(e => (e.params.exceptionDetails && e.params.exceptionDetails.text) || (e.params.args && e.params.args.map(a=>a.value).join(' ')))));
+p.close();

@@ -1,0 +1,4 @@
+import { connect } from './cdp.mjs';
+const p = await connect();
+const out = await p.ev("JSON.stringify({view:document.body.className,mode:[...document.querySelectorAll('[data-mode]')].map(b=>({m:b.dataset.mode,on:b.classList.contains('on')})),w:innerWidth,h:innerHeight,dpr:devicePixelRatio,rail:getComputedStyle(document.getElementById('rail')).display,bar:getComputedStyle(document.getElementById('bar')).display,padOv:getComputedStyle(document.getElementById('pad-overlay')).display,padOvHidden:document.getElementById('pad-overlay').hidden,hiddenEls:[...document.querySelectorAll('.view')].map(v=>v.id+':'+getComputedStyle(v).display),hdr:document.getElementById('hdr-meta').textContent,name:document.getElementById('hdr-name').textContent})");
+console.log(out); p.close();

@@ -1,0 +1,14 @@
+{
+  "port": 8787,
+  "bindHost": "0.0.0.0",
+  "passwordHash": "scrypt$<先运行 node scripts/set-password.js 你的口令 生成>",
+  "helper": {
+    "exePath": "native/dist/PalmHost.exe",
+    "port": 8731
+  },
+  "capture": {
+    "width": 1920,
+    "quality": 70,
+    "fps": 5
+  }
+}

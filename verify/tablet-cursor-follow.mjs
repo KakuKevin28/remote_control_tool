@@ -1,0 +1,22 @@
+import { connect } from './cdp.mjs';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+const dir = fileURLToPath(new URL('.', import.meta.url));
+const ps1 = (name, args = []) => execFileSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', dir + name, ...args]).toString().trim();
+const p = await connect();
+await p.send('Page.reload', { ignoreCache: true });
+await p.sleep(3200);
+const rect = JSON.parse(await p.ev("JSON.stringify(document.getElementById('screen-canvas').getBoundingClientRect())"));
+const q = (fx, fy) => ({ x: Math.round(rect.left + rect.width * fx), y: Math.round(rect.top + rect.height * fy) });
+const mm = (type, pt, buttons) => p.send('Input.dispatchMouseEvent', { type, x: pt.x, y: pt.y, button: 'left', buttons, clickCount: 1 });
+await mm('mousePressed', q(0.20, 0.20), 1);
+await p.sleep(120);
+const c0 = ps1('cursor-pos.ps1');
+for (let i = 1; i <= 8; i++) { await p.sleep(55); await mm('mouseMoved', q(0.20 + i * 0.075, 0.20 + i * 0.0625), 1); }
+await p.sleep(250);
+const c1 = ps1('cursor-pos.ps1');
+const held = ps1('key-state.ps1', ['1']);
+await mm('mouseReleased', q(0.80, 0.70), 0);
+await p.sleep(400);
+console.log(JSON.stringify({ start: c0, afterDrag: c1, expect: [Math.round(1536 * 0.8), Math.round(864 * 0.7)], leftButtonDuringDrag: held, leftButtonAfterRelease: ps1('key-state.ps1', ['1']) }, null, 1));
+p.close();

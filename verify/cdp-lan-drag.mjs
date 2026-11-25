@@ -1,0 +1,15 @@
+import { connect } from './cdp.mjs';
+const p = await connect('192.168.1.100:8787');
+await p.netStart();
+await p.sleep(400);
+const rect = JSON.parse(await p.ev("(()=>{const e=document.getElementById('screen-canvas');const b=e.getBoundingClientRect();return JSON.stringify({x:b.left,y:b.top,w:b.width,h:b.height})})()"));
+console.log('canvas:', JSON.stringify(rect), 'vis:', await p.ev("document.visibilityState"));
+const cx = rect.x + rect.w/2, cy = rect.y + rect.h/2;
+await p.swipe(cx, cy, cx + 118, cy + 58, 14);
+await p.sleep(800);
+const reqs = p.inputReqs();
+console.log('input reqs:', reqs.length);
+console.log('first:', reqs[0]);
+console.log('last:', reqs[reqs.length-1]);
+await p.shot('verify/tablet-12-lan-drag.png');
+p.close();
