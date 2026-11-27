@@ -53,9 +53,14 @@ public class MainActivity extends Activity {
     private static final String KEY_URL = "url";
     private static final String KEY_REMOTE_URL = "remote_url";
     private static final String KEY_HOME_WIFI = "home_wifi";
+    // 永久地址：Tailscale 的 MagicDNS 名。局域网 IP 会跟着 DHCP 换，这个名字不会。
+    // 页面会通过 PalmNative.rememberStable() 把服务端算出来的名字写进来。
+    private static final String KEY_STABLE = "stable_url";
     // 不再写死 IP：电脑的局域网地址由 DHCP 分配，换网段就会变（就发生过 192.168.1.100 -> 192.168.3.16）。
     // 空串表示“还没地址”，连接前先自动发现，发现不到再让用户手填。
     private static final String DEFAULT_URL = "";
+    // 新装的 App 还没有从服务端学到名字时的兜底，正常情况会被 rememberStable() 覆盖。
+    private static final String DEFAULT_STABLE = "https://laptop-6a5or7vj.tail926619.ts.net/";
     private static final int HOME_WIFI_PERMISSION = 1;
 
     private WebView web;
@@ -76,6 +81,8 @@ public class MainActivity extends Activity {
     private int routeVersion;
     // 记住哪个地址已经试过自动发现，避免同一个失败地址来回重试
     private String discoveryTriedFor;
+    // 永久地址这一级也只需试一次，避免"局域网失败→永久地址失败→再回局域网"的死循环
+    private String stableTriedFor;
     private final Runnable checkRoute = () -> chooseConnection(false);
     private final ConnectivityManager.NetworkCallback wifiChanges = new ConnectivityManager.NetworkCallback() {
         @Override public void onAvailable(Network network) { scheduleConnection(); }
@@ -232,33 +239,40 @@ public class MainActivity extends Activity {
         routeHandler.postDelayed(checkRoute, 600);
     }
 
+    /**
+     * 选一个地址去连。顺序固定为：异地地址（不在家时）→ 局域网探测（在家时最快）→ 永久地址兜底。
+     * 永久地址是 Tailscale 的 MagicDNS 名，跟着这台电脑走而不是跟着 IP 走，
+     * 所以电脑换网段、重装系统都不再需要改平板上的设置。
+     */
     private void chooseConnection(boolean force) {
         if (!resumed || web == null || (connectionDialog != null && !connectionErrorDialog)) {
             return;
         }
         int version = ++routeVersion;
+        // 每次重新选路（换 Wi-Fi、回到前台）都重新给降级链机会
+        stableTriedFor = null;
+        discoveryTriedFor = null;
         SharedPreferences settings = prefs();
         String lan = settings.getString(KEY_URL, DEFAULT_URL);
         String remote = settings.getString(KEY_REMOTE_URL, "");
+        String stable = settings.getString(KEY_STABLE, DEFAULT_STABLE);
         if (!remote.isEmpty() && !ConnectionRoutes.isHomeWifi(ConnectionRoutes.currentWifi(this),
                 settings.getString(KEY_HOME_WIFI, ""))) {
             loadConnection(remote, force);
             return;
         }
+        String fallback = stable.isEmpty() ? remote : stable;
         if (lan.isEmpty()) {
-            // 还没地址：先问一句局域网里谁在跑掌上控制台
-            autoDiscover(version, remote);
+            // 还没地址：先问一句局域网里谁在跑掌上控制台，找不到就用永久地址
+            autoDiscover(version, fallback);
             return;
         }
-        if (remote.isEmpty()) {
-            loadConnection(lan, force);
-            return;
-        }
+        final String homeFallback = fallback;
         lanProbe.execute(() -> {
             boolean available = ConnectionRoutes.lanAvailable(lan);
             routeHandler.post(() -> {
                 if (version == routeVersion && resumed && (connectionDialog == null || connectionErrorDialog)) {
-                    loadConnection(available ? lan : remote, force);
+                    loadConnection(available || homeFallback.isEmpty() ? lan : homeFallback, force);
                 }
             });
         });
@@ -295,13 +309,20 @@ public class MainActivity extends Activity {
             return;
         }
         if (!force && url.equals(requestedUrl)) {
-            if (pageFailed && !url.equals(discoveryTriedFor)) {
-                // 连不上多半是电脑换了 IP：先自动发现一次，找到新地址直接重连，否则才弹框
-                discoveryTriedFor = url;
-                autoDiscover(routeVersion, "");
-                return;
-            }
             if (pageFailed) {
+                // 连不上就逐级降级：先换永久地址（最可靠，不依赖局域网广播），
+                // 再自动发现局域网里的新地址，最后才让用户手填。每级只试一次。
+                String stable = prefs().getString(KEY_STABLE, DEFAULT_STABLE);
+                if (!stable.isEmpty() && !stable.equals(url) && !stable.equals(stableTriedFor)) {
+                    stableTriedFor = stable;
+                    loadConnection(stable, true);
+                    return;
+                }
+                if (!url.equals(discoveryTriedFor)) {
+                    discoveryTriedFor = url;
+                    autoDiscover(routeVersion, "");
+                    return;
+                }
                 showConnectionDialog(true);
             }
             return;
@@ -338,9 +359,14 @@ public class MainActivity extends Activity {
         int inset = Math.round(24 * getResources().getDisplayMetrics().density);
         form.setPadding(inset, 0, inset, 0);
         EditText lan = addAddress(form, "局域网地址", settings.getString(KEY_URL, DEFAULT_URL),
-                "点“自动发现”，或手填 192.168.x.x:8787");
-        EditText remote = addAddress(form, "异地地址", settings.getString(KEY_REMOTE_URL, ""),
-                "https://电脑名.网络名.ts.net");
+                "只在本机局域网内有效；点“自动发现”或手填 192.168.x.x:8787");
+        // 永久地址已经内置在 App 里了，这里直接预填，用户点一次"连接"就记下来；
+        // 以后电脑换网段也只是局域网那一栏失效，这一栏不用动。
+        String savedRemote = settings.getString(KEY_REMOTE_URL, "");
+        String stable = settings.getString(KEY_STABLE, DEFAULT_STABLE);
+        EditText remote = addAddress(form, "永久地址（异地）",
+                savedRemote.isEmpty() ? stable : savedRemote,
+                "https://电脑名.网络名.ts.net — 这个不用改，局域网连不上时自动用它");
         CheckBox home = new CheckBox(this);
         home.setText("将当前 Wi-Fi 设为家里网络");
         home.setChecked(settings.getString(KEY_HOME_WIFI, "").isEmpty());
@@ -448,6 +474,22 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public boolean hasPhysicalKeyboard() {
             return hasExternalKeyboard();
+        }
+
+        /**
+         * 页面把服务端算出的永久地址交给原生保存。这样即使以后换了电脑、
+         * 换了 Tailscale 网络，App 也不用重新手填地址。
+         */
+        @JavascriptInterface
+        public void rememberStable(String url) {
+            if (url == null) {
+                return;
+            }
+            final String value = url.trim();
+            if (!value.startsWith("http://") && !value.startsWith("https://")) {
+                return;
+            }
+            prefs().edit().putString(KEY_STABLE, value).apply();
         }
 
         @JavascriptInterface

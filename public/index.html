@@ -13,7 +13,7 @@
 <link rel="manifest" href="manifest.webmanifest" />
 <link rel="icon" href="icon-192.png" sizes="192x192" />
 <link rel="apple-touch-icon" href="icon-192.png" />
-<link rel="stylesheet" href="app.css?v=8" />
+<link rel="stylesheet" href="app.css?v=9" />
 </head>
 <body>
 <div class="app">
@@ -378,6 +378,12 @@
     </div>
 
     <div class="group">
+      <div class="group-title">永久地址</div>
+      <div class="kv"><span>固定域名</span><b id="more-stable">读取中…</b></div>
+      <p class="group-hint" id="more-stable-hint">这个地址跟着这台电脑走，换路由器、换网段、重装系统都不变。平板连不上局域网时会自动回退到这里。</p>
+    </div>
+
+    <div class="group">
       <div class="group-title">连接状态</div>
       <div class="kv"><span>地址</span><b id="more-origin">—</b></div>
       <div class="kv"><span>延迟</span><b id="more-latency">—</b></div>
@@ -423,6 +429,6 @@
   <p style="padding:24px;color:#E9EDF5;background:#080A0F;font-family:sans-serif">这个页面需要启用 JavaScript 才能显示电脑画面。</p>
 </noscript>
 
-<script src="app.js?v=8"></script>
+<script src="app.js?v=9"></script>
 </body>
 </html>

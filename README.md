@@ -108,6 +108,23 @@ http://<电脑局域网 IP>:8787      # 启动日志会打印实际地址
   只放行专用网络会直接连不上）。手动核验：`powershell -File scripts\doctor.ps1`。
 - 自动发现靠广播，AP 隔离（路由器的"访客网络/客户端隔离"）会拦掉它，这种 Wi-Fi 下只能手填地址。
 
+## 永久地址：换网段、换路由器都不用改
+
+局域网 IP 是路由器临时分配的，真正不变的是这台电脑的 Tailscale 名字：
+
+```
+https://laptop-6a5or7vj.tail926619.ts.net/
+```
+
+- 后端启动时探测 Tailscale（`server/identity.js`：`tailscale status --json` 取 `Self.DNSName`，
+  再读 `tailscale serve status` 判断 443 是否已反代到本端口），结果缓存 60 秒，通过
+  `/api/endpoints` 的 `stable` / `stableList` 下发给页面。没装 Tailscale 的机器返回 null，不影响局域网直连。
+- 页面「更多 → 永久地址」显示这个域名，并把它写回 App（`PalmNative.rememberStable`），平板自己记住。
+- 选路顺序：在家 Wi-Fi 且局域网可达 → 局域网（延迟最低）；局域网不可达 → 永久地址；永久地址也不可达 →
+  自动发现一次 → 最后才弹手填窗口。每一级只试一次，不会来回跳。
+- 所以 DHCP 换 IP、换路由器、换网段都不用再改地址；平板不在同一 Wi-Fi 时也走它。
+- 这条通道要求平板也登录同一个 tailnet（平板装 Tailscale 并登录）；平板没装时只能用局域网地址。
+
 首次运行没有 `config.json` 时会用默认值启动（口令为空，登录会提示先设口令）。
 
 ## 装成开机自启（需要管理员）
@@ -120,7 +137,7 @@ powershell -ExecutionPolicy Bypass -File scripts\uninstall.ps1   # 全量还原
 `install.ps1` 做六件事：写配置 → 编译助手 → 注册计划任务（**仅用户登录时运行 + 最高权限**，
 否则进程落到 session 0 会截出黑屏）→ 加 8787 TCP + 8788 UDP 入站规则（所有网络类型）→ 关掉睡眠/休眠/合盖
 （原电源方案 GUID 和交流电设定记在 `scripts/.install-state.json`，卸载时还原到原方案）→ 启动并打印访问地址。
-计划任务用 PalmHost 的图形启动器在 Windows 登录时静默启动后端。双击任务栏通知区域的 PalmConsole 图标可打开本机窗口，查看或复制平板地址、打开网页登录和设置访问口令。关闭或最小化窗口后，远控继续运行。右键托盘图标选择「退出掌上控制台」会停止服务并断开平板。双击桌面快捷方式可重新启动。退出只影响当前 Windows 登录，下次登录会照常自启。失败后每分钟重试，最多连续重试五次，同时每五分钟补启动，运行中的实例会被保留。电脑未登录、锁屏或睡眠时无法控制桌面。
+计划任务用 PalmHost 的图形启动器在 Windows 登录时静默启动后端。双击任务栏通知区域的 PalmConsole 图标可打开本机窗口，查看或复制平板地址、打开网页登录和设置访问口令。关闭或最小化窗口后，远控继续运行。右键托盘图标选择「退出掌上控制台」会停止服务并断开平板。双击桌面快捷方式可重新启动。退出只影响当前 Windows 登录，下次登录会照常自启。失败后每分钟重试，最多连续重试五次。**没有「每五分钟补启动」**：那会反复拉起第二套实例，抢 UDP 8788 的应答、把平板带到别的端口；现在端口被占时后端直接退出并提示「已有一个在运行」（`server/server.js` 的 `EADDRINUSE` 分支），只用默认 `config.json` 的实例才应答自动发现。电脑未登录、锁屏或睡眠时无法控制桌面。
 旧版安装记录如果缺少原方案和休眠超时，卸载会保留记录并提示手动核对电源设置。
 `uninstall.ps1` 按记录还原电源策略、删任务、删规则、停进程；**不会删** `config.json` 和日志。
 
@@ -314,7 +331,7 @@ tools/                       便携工具链（JDK 21 + build-tools 34 + android
 
 - 壳做五件事：全屏 WebView 打开自动发现到的 `http://<电脑>:8787/?app=1`、隐系统栏、屏幕常亮、返回键先退沉浸再退 App，
   以及把 `ACTION_HOVER_MOVE` 转给页面的 `window.palmHover`（全屏鼠标融合）。
-- 平板 App 的局域网地址默认留空走自动发现（UDP 8788 广播），也可以手填或点「自动发现」按钮；「连接地址」还能保存 Tailscale 的 HTTPS 地址。把当前 Wi-Fi 设为家里网络后，App 会在该网络下优先使用可用的局域网地址，换到其他网络时会切到 Tailscale。Android 需要仅使用 App 时的精确位置权限来读取已保存 Wi-Fi 的名称及网络 ID。两个地址首次使用时分别登录。
+- 平板 App 的局域网地址默认留空走自动发现（UDP 8788 广播），也可以手填或点「自动发现」按钮；「连接地址」还能保存 Tailscale 的 HTTPS 地址。把当前 Wi-Fi 设为家里网络后，App 会在该网络下优先使用可用的局域网地址，换到其他网络时会切到 Tailscale。Android 需要仅使用 App 时的精确位置权限来读取已保存 Wi-Fi 的名称及网络 ID。两个地址首次使用时分别登录。「更多 → 永久地址」会显示并记住 Tailscale 固定域名（`https://<电脑名>.<tailnet>.ts.net/`），局域网连不上时 App 自动回退到它，换网段不用再改地址。
 - 连不上电脑时也能在弹窗中修改地址。App 回到前台会重新检查连接，并恢复沉浸视图。
 - 构建：先跑一次 `scripts/fetch-android-tools.ps1`（下 JDK 与 SDK 到 `tools/`，约 430 MB），以后只跑
   `scripts/build-android.ps1` 出 APK；装：`adb install -r native\dist\PalmConsole.apk`。
@@ -338,6 +355,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File test/upgrade.test.ps1
 原生助手和 PowerShell 回归测试使用替身验证倒计时、按键释放与电源设置还原。
 
 Node 24.16 不接受目录参数——`node --test test/` 会报 `Cannot find module`，所以统一用 `node --test`。
+改 `scripts/*.ps1` 后必须保持 UTF-8 **带 BOM**：PowerShell 5.1 把无 BOM 的 UTF-8 当 ANSI 读，中文会变乱码并直接解析失败（`Unexpected token`）。多数编辑器/工具改完会去掉 BOM，补回来：`$t=[IO.File]::ReadAllText($p,[Text.Encoding]::UTF8); [IO.File]::WriteAllText($p,$t,(New-Object Text.UTF8Encoding($true)))`。
 覆盖口令哈希格式、盐随机、坏哈希不抛异常、5 次失败锁定与解锁、失败计数清零、会话生命周期、
 会话哈希落盘与重启恢复、Cookie 解析与「记住」差异、截图参数夹取、输入消息校验。
 
@@ -432,6 +450,8 @@ Node 24.16 不接受目录参数——`node --test test/` 会报 `Cannot find mo
 | 现象 | 先看这里 |
 |---|---|
 | 平板打不开页面 | 后端是否在跑（`/healthz`）；防火墙有没有 TCP 8787 和 UDP 8788 入站规则；平板和电脑是否同一网段（跨网段会报 `ERR_ADDRESS_UNREACHABLE`，让平板连同一个 Wi-Fi） |
+| 平板连到了错误的端口（如 8799） | 本机有第二套后端在跑（旧实例，或带 `PALM_CONFIG` 的测试实例）：发现回包里带的是它自己的端口。`scripts\doctor.ps1` 会直接报「存在多个后端实例」；或执行 `Get-CimInstance Win32_Process -Filter "Name='node.exe'"` 看 CommandLine 里带 `server/server.js` 的进程，只留监听 8787 的那个 |
+| 换了网段 / 换了路由器后连不上 | 不用再改地址：App 会回退到「永久地址」。先看「更多 → 永久地址」有没有值，以及平板是否在线 tailnet（`tailscale status`） |
 | 登录页底部显示「服务未启动」 | `node server/server.js` 没起来，或者端口被占 |
 | 能登录、画面全黑 | 助手是否截到的是锁屏/登录界面；看 `%LOCALAPPDATA%\PalmHost\palmhost.log` |
 | 顶栏「离线」 | 助手进程崩了；后端会在 3 秒后重启它，连续 5 次失败才标离线，日志里有原因 |

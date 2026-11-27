@@ -97,12 +97,14 @@ if (-not $nodeCommand) { throw '找不到 node，请先安装 Node.js 24 并确�
 $userName = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 $action = New-ScheduledTaskAction -Execute $helperExe -Argument ('--backend "' + $nodeCommand.Source + '" server\server.js') -WorkingDirectory $root
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $userName
-$retryTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) -RepetitionInterval (New-TimeSpan -Minutes 5)
-$retryTrigger.Repetition.StopAtDurationEnd = $false
+# 曾经这里还有一个「每 5 分钟重复触发」的补救触发器，本意是万一后端起不来就再拉一次。
+# 实际后果：PalmHost 意外退出后 node 变成孤儿进程继续占着端口，5 分钟后触发器又拉起一套
+# PalmHost+node，于是同时跑着两个实例（多出来的那套会抢 UDP 8788 发现端口，把平板带偏）。
+# 现在靠 RestartOnFailure 兜崩溃、靠 server.js 的单实例保护兜重复，不再需要重复触发。
 # Interactive = 仅在用户登录时运行，这样进程在用户会话里，截图才不是黑屏
 $principal = New-ScheduledTaskPrincipal -UserId $userName -LogonType Interactive -RunLevel Highest
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -StartWhenAvailable -RestartCount 5 -RestartInterval (New-TimeSpan -Minutes 1)
-Register-ScheduledTask -TaskName $taskName -Action $action -Trigger @($trigger, $retryTrigger) -Principal $principal -Settings $settings -Description '掌上控制台后端：用户登录后自动启动，仅供局域网访问' -Force | Out-Null
+Register-ScheduledTask -TaskName $taskName -Action $action -Trigger @($trigger) -Principal $principal -Settings $settings -Description '掌上控制台后端：用户登录后自动启动，仅供局域网访问' -Force | Out-Null
 Write-Host ('计划任务已就绪: ' + $taskName)
 
 Write-Step '4/6 防火墙规则'

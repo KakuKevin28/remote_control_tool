@@ -70,6 +70,17 @@ try {
   Add-Issue '本机 /healthz 不通'
 }
 
+$nodeProcs = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
+  Where-Object { $_.CommandLine -and $_.CommandLine -match 'server[\\/]server\.js' })
+if ($nodeProcs.Count -gt 1) {
+  Write-Bad ('同时有 ' + $nodeProcs.Count + ' 个后端进程（PID ' + (@($nodeProcs | Select-Object -ExpandProperty ProcessId) -join ',') + '）：多余的实例会抢 UDP 8788 的应答，把平板带到错误端口')
+  Add-Issue '存在多个后端实例'
+} elseif ($nodeProcs.Count -eq 1) {
+  Write-Ok ('只有一个后端实例（PID ' + $nodeProcs[0].ProcessId + '）')
+} else {
+  Write-Warn '没找到 node 后端进程（可能由 PalmHost 外壳启动，进程名不同）'
+}
+
 Write-Head '2/5 防火墙'
 $rules = Get-NetFirewallRule -DisplayName $firewallName -ErrorAction SilentlyContinue
 if (-not $rules) {
@@ -179,8 +190,19 @@ if (Test-Path $tailExe) {
 foreach ($entry in $tailEntries) {
   Write-Info ('Tailscale：http://' + $entry.Address + ':' + $port + '/   （平板不在同一 Wi-Fi 时用这个，需平板也开 Tailscale）')
 }
+$serveOk = $false
 if ($magicName) {
   Write-Info ('Tailscale 域名：http://' + $magicName + ':' + $port + '/   （地址不会随路由器换网段而变化）')
+  try {
+    foreach ($serveLine in @(& $tailExe serve status 2>$null)) {
+      if ($serveLine -match ('127\.0\.0\.1:' + $port) -or $serveLine -match ('localhost:' + $port)) { $serveOk = $true }
+    }
+  } catch { }
+  if ($serveOk) {
+    Write-Ok ('永久地址：https://' + $magicName + '/   （平板首选这个，换网段不用改）')
+  } else {
+    Write-Warn ('永久地址只能直连端口：http://' + $magicName + ':' + $port + '/   （没检测到 tailscale serve 把 443 反代到 ' + $port + '）')
+  }
 }
 if ($tailEntries.Count -eq 0) { Write-Info 'Tailscale：未连接（异地时没有兜底通道）' }
 
@@ -196,3 +218,4 @@ Write-Info '  1. 和电脑连同一个 Wi-Fi（同一 SSID，别用访客网络�
 Write-Info '  2. App 里点「自动发现」，或把「局域网地址」填成上面第 4 节的地址'
 Write-Info '  3. 路由器没开「AP 隔离 / 访客网络隔离」'
 Write-Info '  4. 地址栏能打开 http://<电脑IP>:<端口>/healthz 并看到 {"ok":true}'
+Write-Info '  5. 换网段还连不上时，把第 4 节的「永久地址」填进 App 的「连接地址」（需平板也登录同一个 tailnet）'

@@ -61,7 +61,9 @@ function createDiscovery({ port = DISCOVERY_PORT, httpPort, scheme = 'http', log
   return {
     start() {
       if (socket || stopped) return;
-      const s = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+      // 不能用 reuseAddr：那会让同一台机器上的第二个实例（例如测试实例、残留的孤儿进程）
+      // 也绑上 8788 并抢先应答，把平板带到错误的端口上。独占绑定才能保证只有一个声音。
+      const s = dgram.createSocket({ type: 'udp4' });
       socket = s;
       s.on('error', (error) => {
         // 端口被占用不该拖垮整个后端起不来：发现功能关掉，手填地址照样能用

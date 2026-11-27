@@ -1823,6 +1823,7 @@
     $('more-focus').textContent = sys.foregroundTitle || '—';
     $('more-uptime').textContent = fmtDuration((Date.now() - state.connectedAt) / 1000);
     loadApkInfo();
+    loadStableAddress();
   }
 
   // 安装包信息只在打开面板时取一次，避免每次开面板都打一次请求。
@@ -1840,6 +1841,34 @@
       // 拉不到就别锁死，下次打开面板再试。
       apkInfoLoaded = false;
       $('more-apk-info').textContent = '读取失败';
+    });
+  }
+
+  // 永久地址只在打开面板时取一次；顺带通过原生桥写进平板 App，
+  // 这样即使局域网 IP 变了、自动发现也没广播过去，App 还有这个名字可以回退。
+  var stableLoaded = false;
+  function loadStableAddress() {
+    if (stableLoaded) { return; }
+    stableLoaded = true;
+    requestJSON('/api/endpoints', { timeout: 6000 }).then(function (r) {
+      if (!r.ok || !r.data || !r.data.ok) { stableLoaded = false; $('more-stable').textContent = '读取失败'; return; }
+      var stable = r.data.stable || '';
+      if (!stable) {
+        $('more-stable').textContent = '未配置';
+        $('more-stable-hint').textContent = '这台电脑没检测到 Tailscale。装上并登录 Tailscale 后，这里会自动出现一个永不变化的域名。';
+        return;
+      }
+      $('more-stable').textContent = r.data.dnsName || stable;
+      var list = r.data.stableList || [];
+      if (list.length > 1) {
+        $('more-stable-hint').textContent = '首选 ' + list[0] + '，连不上自动换 ' + list[1] + '。平板已记住它，换网段不用再改地址。';
+      }
+      if (window.PalmNative && typeof window.PalmNative.rememberStable === 'function') {
+        try { window.PalmNative.rememberStable(stable); } catch (e) { /* 用浏览器打开时没有原生桥 */ }
+      }
+    }).catch(function () {
+      stableLoaded = false;
+      $('more-stable').textContent = '读取失败';
     });
   }
 

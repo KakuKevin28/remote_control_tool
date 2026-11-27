@@ -7,6 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 const auth = require('./auth');
+const identity = require('./identity');
 const { TIERS, LIMITS } = require('./capture-tiers');
 
 const BODY_LIMIT = 512 * 1024;
@@ -558,18 +559,30 @@ function createRouter(context) {
     }
   }
 
-  function handleEndpoints(request, response) {
+  async function handleEndpoints(request, response) {
     if (request.method !== 'GET') {
       sendJson(response, 405, { ok: false, error: 'method not allowed' });
       return;
     }
     const scheme = request.socket?.encrypted ? 'https' : 'http';
     const lan = lanUrls(config.port, scheme);
+    // 局域网地址会随 DHCP 变，Tailscale 的 MagicDNS 名不会：一起下发，
+    // 让平板 App 存下这个名字，换网段时自动回退，不必再手改 IP。
+    let stable = null;
+    try {
+      stable = await identity.stableAddress(config.port);
+    } catch (error) {
+      stable = null;
+    }
     sendJson(response, 200, {
       ok: true,
       lan,
       origin: lan.length > 0 ? lan[0].url : scheme + '://127.0.0.1:' + config.port,
-      port: config.port
+      port: config.port,
+      host: os.hostname(),
+      dnsName: stable ? stable.dnsName : '',
+      stable: stable ? stable.stable : '',
+      stableList: stable ? stable.stableList : []
     });
   }
 
@@ -719,7 +732,7 @@ async function handleEvents(request, response, session) {
         await handlePower(request, response);
         return true;
       case '/api/endpoints':
-        handleEndpoints(request, response);
+        await handleEndpoints(request, response);
         return true;
       case '/api/events':
         await handleEvents(request, response, session);
