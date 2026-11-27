@@ -47,6 +47,11 @@ powershell -ExecutionPolicy Bypass -File scripts\doctor.ps1
 3. **把平板上的壳 App 换成新版**
    平板浏览器打开 `http://<电脑IP>:8787/`，登录卡片上有「下载新版 App 安装包」，也可以直接开 `http://<电脑IP>:8787/update.apk`。
    新版 App 会自动发现局域网里的电脑（UDP 8788 广播应答），不再把 `192.168.1.100` 写死。
+   App 里可以存两个地址：**局域网地址**（自动发现会写进去）和**异地地址**（Tailscale）。
+   填了异地地址、且当前 Wi-Fi 不是设置里记下的「家用 Wi-Fi」时，直接走异地地址；
+   在家用 Wi-Fi 上则先探测局域网地址，不通再退回异地地址。
+   平板这次实际生效的是异地地址 `https://laptop-6a5or7vj.tail926619.ts.net/`——Tailscale Serve 已经把 443
+   反代到本机 8787，所以不用写端口，也不受路由器换网段影响。
    `GET /update.json` 给出安装包大小、SHA-256 和编译时间，`HEAD /update.apk` 带 `X-Palm-Apk-Sha256`，可以先核对再装。
    旧版 App 里点下载链接没反应是正常的：旧版 WebView 没有下载监听，这一次必须用平板浏览器下载安装。
 
