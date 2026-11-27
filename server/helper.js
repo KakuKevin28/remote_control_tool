@@ -10,6 +10,7 @@ const RESTART_DELAY_MS = 3000;
 const RETRY_AFTER_GIVE_UP_MS = 60000;
 const MAX_CONSECUTIVE_FAILURES = 5;
 const PREPARE_TIMEOUT_MS = 30000;
+const HEALTH_FAILURE_LIMIT = 3;
 
 class Helper {
   constructor(options) {
@@ -17,10 +18,15 @@ class Helper {
     this.port = options.port;
     this.token = options.token;
     this.root = options.root;
+    this.desktopEnv = options.desktopEnv;
+    this.onPasswordChanged = options.onPasswordChanged;
+    this.onTrayExit = options.onTrayExit;
 
     this.child = null;
     this.ready = false;
     this.latencyMs = null;
+    this.inputLease = false;
+    this.touchInput = false;
     this.error = null;
     this.failures = 0;
     this.stopping = false;
@@ -28,6 +34,8 @@ class Helper {
 
     this.restartTimer = null;
     this.pingTimer = null;
+    this.pingChild = null;
+    this.healthFailures = 0;
     this.readyTimer = null;
     this.spawnError = null;
     this.starting = false;
@@ -45,6 +53,8 @@ class Helper {
       online: this.ready,
       name: this.name,
       latencyMs: this.latencyMs,
+      inputLease: this.inputLease,
+      touchInput: this.ready && this.touchInput,
       error: this.error
     };
   }
@@ -59,6 +69,7 @@ class Helper {
       child = spawn(this.exePath, ['--port', String(this.port), '--token', this.token], {
         cwd: this.root,
         windowsHide: true,
+        env: { ...process.env, ...this.desktopEnv },
         stdio: ['ignore', 'pipe', 'pipe']
       });
     } catch (error) {
@@ -68,6 +79,9 @@ class Helper {
     }
 
     this.child = child;
+    this.inputLease = false;
+    this.touchInput = false;
+    this.healthFailures = 0;
     this.starting = false;
     this.systemCache = { at: 0, value: null };
     this.displayCache = { at: 0, value: null };
@@ -88,7 +102,7 @@ class Helper {
       while (index >= 0) {
         const line = buffer.slice(0, index).replace(/\r$/, '');
         buffer = buffer.slice(index + 1);
-        if (line.trim()) this.onStdoutLine(line);
+        if (line.trim() && this.child === child && !this.stopping && !child.killed) this.onStdoutLine(line);
         index = buffer.indexOf('\n');
       }
       if (buffer.length > 8192) buffer = buffer.slice(-1024);
@@ -108,8 +122,9 @@ class Helper {
 
     child.on('close', (code) => {
       clearTimeout(prepareTimer);
-      if (this.child === child) this.child = null;
-      const wasReady = this.ready;
+      if (this.child !== child) return;
+      this.child = null;
+      this.pingChild = null;
       this.ready = false;
       this.latencyMs = null;
       this.stopPing();
@@ -118,18 +133,19 @@ class Helper {
         this.readyTimer = null;
       }
       if (this.stopping) return;
-      if (wasReady) {
-        // 跑起来之后崩掉，失败计数从零开始，仍然按 3 秒节奏重启。
-        this.failures = 0;
-        this.error = null;
-        this.onFailure('助手进程退出' + (code === null || code === undefined ? '' : '（exit ' + code + '）'));
-      } else {
-        this.onFailure(this.spawnError || '助手进程未能就绪' + (code === null || code === undefined ? '' : '（exit ' + code + '）'));
-      }
+      this.onFailure(this.spawnError || '助手进程退出' + (code == null ? '' : '（exit ' + code + '）'));
     });
   }
 
   onStdoutLine(line) {
+    if (line === 'PALM-TRAY-EXIT') {
+      this.onTrayExit?.();
+      return;
+    }
+    if (line === 'PALM-PASSWORD-CHANGED') {
+      this.onPasswordChanged?.();
+      return;
+    }
     if (line.indexOf('PALM-READY') === 0) {
       this.ready = true;
       this.error = null;
@@ -144,11 +160,6 @@ class Helper {
     console.log('[helper] 助手已就绪，端口 ' + this.port);
     this.ping();
     this.startPing();
-    // 连续失败按「短时间内反复起不来」算：稳住 10 秒才把失败计数清零。
-    if (this.readyTimer) clearTimeout(this.readyTimer);
-    this.readyTimer = setTimeout(() => {
-      if (this.ready) this.failures = 0;
-    }, 10000);
   }
 
   onFailure(message) {
@@ -190,13 +201,50 @@ class Helper {
   }
 
   async ping() {
+    const child = this.child;
+    if (!child || this.stopping || this.pingChild === child || child.killed) return;
+    if (this.healthFailures >= HEALTH_FAILURE_LIMIT) {
+      this.restartUnhealthy(child);
+      return;
+    }
     if (!this.ready) return;
+
+    this.pingChild = child;
     const startedAt = Date.now();
     try {
-      const response = await this.request('/health', { timeoutMs: 2000 });
-      if (response.status === 200) this.latencyMs = Date.now() - startedAt;
-    } catch (error) {
+      const response = await this.requestJson('/health', { timeoutMs: 2000 });
+      if (response.status !== 200 || response.json?.ok !== true) throw new Error('invalid health response');
+      if (this.child !== child || this.stopping) return;
+      this.latencyMs = Date.now() - startedAt;
+      this.inputLease = response.json.inputLease === true;
+      this.touchInput = response.json.touchInput === true && this.inputLease;
+      this.healthFailures = 0;
+      if (!this.readyTimer) {
+        this.readyTimer = setTimeout(() => {
+          if (this.child === child && this.healthFailures === 0) this.failures = 0;
+          this.readyTimer = null;
+        }, 10000);
+      }
+    } catch {
+      if (this.child !== child || this.stopping) return;
       this.latencyMs = null;
+      if (this.readyTimer) clearTimeout(this.readyTimer);
+      this.readyTimer = null;
+      this.healthFailures += 1;
+      if (this.healthFailures >= HEALTH_FAILURE_LIMIT) this.restartUnhealthy(child);
+    } finally {
+      if (this.pingChild === child) this.pingChild = null;
+    }
+  }
+
+  restartUnhealthy(child) {
+    this.ready = false;
+    this.error = '助手健康检查连续失败，正在重启';
+    this.spawnError = this.error;
+    try {
+      if (!child.kill()) console.warn('[helper] 未能结束无响应的助手，将重试');
+    } catch (error) {
+      console.warn('[helper] 结束无响应的助手失败: ' + error.message);
     }
   }
 
@@ -238,20 +286,23 @@ class Helper {
     });
   }
 
-  async input(message) {
+  async input(message, controller) {
     return this.requestJson('/input', {
       method: 'POST',
+      headers: { 'X-Palm-Controller': controller },
       json: message,
       timeoutMs: 3000
     });
   }
 
   async power(payload) {
-    return this.requestJson('/power', {
+    const result = await this.requestJson('/power', {
       method: 'POST',
       json: payload,
-      timeoutMs: 3000
+      timeoutMs: 12000
     });
+    this.systemCache = { at: 0, value: null };
+    return result;
   }
 
   request(pathname, options) {
@@ -269,6 +320,7 @@ class Helper {
         (response) => {
           const chunks = [];
           response.on('data', (chunk) => chunks.push(chunk));
+          response.on('error', reject);
           response.on('end', () => {
             resolve({
               status: response.statusCode || 0,
@@ -307,6 +359,13 @@ class Helper {
 
   async stop() {
     this.stopping = true;
+    if (this.ready && this.inputLease) {
+      try {
+        await this.requestJson('/input/release-all', { method: 'POST', timeoutMs: 1000 });
+      } catch (error) {
+        console.warn('[helper] 退出前释放输入失败: ' + error.message);
+      }
+    }
     this.stopPing();
     if (this.readyTimer) clearTimeout(this.readyTimer);
     this.readyTimer = null;

@@ -5,7 +5,8 @@
 param(
   [switch]$SkipBuild,
   [switch]$SkipPower,
-  [switch]$NoStart
+  [switch]$NoStart,
+  [string[]]$RemoteAddress = @('LocalSubnet')
 )
 
 $ErrorActionPreference = 'Stop'
@@ -14,10 +15,7 @@ $statePath = Join-Path $PSScriptRoot '.install-state.json'
 $configPath = Join-Path $root 'config.json'
 $taskName = 'PalmConsole'
 $firewallName = 'Palm Console 8787'
-$subSleep = '238C9FA8-0AAD-41ED-83F4-97BE242C8F20'
-$standbyIdle = '29F6C1DB-86DA-48C5-9FDB-F2B67B1F44DA'
-$subButtons = '4F971E89-EEBD-4455-A8DE-9E59040E7347'
-$lidAction = '5CA83367-6E45-459F-A27B-476B1D01C936'
+. (Join-Path $PSScriptRoot 'power-settings.ps1')
 
 function Write-Step([string]$text) {
   Write-Host ''
@@ -34,30 +32,23 @@ function Assert-Admin {
   }
 }
 
-# 旧值放在改动之前读，卸载脚本据此原样还原。
-function Get-PowerAcIndex([string]$sub, [string]$setting) {
-  $lines = & powercfg /query SCHEME_CURRENT $sub $setting 2>$null
-  if ($LASTEXITCODE -ne 0) { return $null }
-  $values = @()
-  foreach ($line in $lines) {
-    if ($line -match '0x([0-9a-fA-F]{8})') { $values += $matches[1] }
+function Save-InstallState($state) {
+  $temporary = $statePath + '.tmp'
+  $json = $state | ConvertTo-Json -Depth 5
+  [System.IO.File]::WriteAllText($temporary, $json, (New-Object System.Text.UTF8Encoding($false)))
+  if ([System.IO.File]::Exists($statePath)) {
+    [System.IO.File]::Replace($temporary, $statePath, [NullString]::Value)
+  } else {
+    [System.IO.File]::Move($temporary, $statePath)
   }
-  # powercfg 输出顺序固定：先交流(AC)后直流(DC)
-  if ($values.Count -lt 1) { return $null }
-  return [Convert]::ToInt32($values[0], 16)
 }
 
 Assert-Admin
 
 Write-Step '1/6 生成配置'
 if (-not (Test-Path $configPath)) {
-  $config = [ordered]@{
-    port = 8787
-    bindHost = '0.0.0.0'
-    passwordHash = ''
-    helper = [ordered]@{ exePath = 'native/dist/PalmHost.exe'; port = 8731 }
-    capture = [ordered]@{ width = 1280; quality = 55; fps = 3 }
-  }
+  $config = Get-Content (Join-Path $root 'config.example.json') -Encoding UTF8 -Raw | ConvertFrom-Json
+  $config.passwordHash = ''
   $json = $config | ConvertTo-Json -Depth 5
   # 不带 BOM：服务端用 JSON.parse 读它
   [System.IO.File]::WriteAllText($configPath, $json, (New-Object System.Text.UTF8Encoding($false)))
@@ -65,8 +56,22 @@ if (-not (Test-Path $configPath)) {
 } else {
   Write-Host ('沿用已有 ' + $configPath)
 }
-$config = Get-Content $configPath -Raw | ConvertFrom-Json
+$config = Get-Content $configPath -Encoding UTF8 -Raw | ConvertFrom-Json
 $port = [int]$config.port
+$state = if (Test-Path -LiteralPath $statePath) {
+  Get-Content $statePath -Encoding UTF8 -Raw | ConvertFrom-Json
+} else {
+  [PSCustomObject]@{
+    installedAt = (Get-Date).ToString('o')
+    taskName = $taskName
+    firewallName = $firewallName
+    powerChanged = $false
+  }
+}
+
+if (-not $SkipPower -and $state.powerChanged -and -not $state.powerScheme) {
+  throw '旧安装记录缺少原电源方案与休眠超时。请先手动核对电源设置，或用 -SkipPower 安装。'
+}
 
 if ([string]::IsNullOrWhiteSpace($config.passwordHash) -or $config.passwordHash -like '*<*') {
   Write-Host '还没设置登录口令，装完请执行：' -ForegroundColor Yellow
@@ -88,59 +93,40 @@ Write-Step '3/6 注册计划任务'
 $nodeCommand = Get-Command node -ErrorAction SilentlyContinue
 if (-not $nodeCommand) { throw '找不到 node，请先安装 Node.js 24 并确认在 PATH 里' }
 $userName = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-$action = New-ScheduledTaskAction -Execute $nodeCommand.Source -Argument 'server\server.js' -WorkingDirectory $root
+$action = New-ScheduledTaskAction -Execute $helperExe -Argument ('--backend "' + $nodeCommand.Source + '" server\server.js') -WorkingDirectory $root
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $userName
+$retryTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) -RepetitionInterval (New-TimeSpan -Minutes 5)
+$retryTrigger.Repetition.StopAtDurationEnd = $false
 # Interactive = 仅在用户登录时运行，这样进程在用户会话里，截图才不是黑屏
 $principal = New-ScheduledTaskPrincipal -UserId $userName -LogonType Interactive -RunLevel Highest
-$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -StartWhenAvailable
-Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description '掌上控制台后端：用户登录后自动启动，仅供局域网访问' -Force | Out-Null
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -StartWhenAvailable -RestartCount 5 -RestartInterval (New-TimeSpan -Minutes 1)
+Register-ScheduledTask -TaskName $taskName -Action $action -Trigger @($trigger, $retryTrigger) -Principal $principal -Settings $settings -Description '掌上控制台后端：用户登录后自动启动，仅供局域网访问' -Force | Out-Null
 Write-Host ('计划任务已就绪: ' + $taskName)
 
 Write-Step '4/6 防火墙规则'
 Get-NetFirewallRule -DisplayName $firewallName -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
-New-NetFirewallRule -DisplayName $firewallName -Direction Inbound -Action Allow -Protocol TCP -LocalPort $port -Profile Private -Description '掌上控制台（仅专用网络）' | Out-Null
+New-NetFirewallRule -DisplayName $firewallName -Direction Inbound -Action Allow -Protocol TCP -LocalPort $port -Profile Private -RemoteAddress $RemoteAddress -Description '掌上控制台（仅专用网络）' | Out-Null
 Write-Host ('已放行 TCP ' + $port + '，仅专用网络')
-
-$state = [ordered]@{
-  installedAt = (Get-Date).ToString('o')
-  taskName = $taskName
-  firewallName = $firewallName
-  powerChanged = $false
-  standbyAc = $null
-  lidAc = $null
-}
-if (Test-Path $statePath) {
-  $oldState = Get-Content $statePath -Raw | ConvertFrom-Json
-  if ($oldState -and $oldState.powerChanged) {
-    $state.standbyAc = $oldState.standbyAc
-    $state.lidAc = $oldState.lidAc
-    $state.powerChanged = $true
-  }
-}
 
 Write-Step '5/6 电源策略（交流电不睡眠、合盖不休眠）'
 if ($SkipPower) {
   Write-Host '已跳过（-SkipPower）'
 } else {
   if (-not $state.powerChanged) {
-    $state.standbyAc = Get-PowerAcIndex $subSleep $standbyIdle
-    $state.lidAc = Get-PowerAcIndex $subButtons $lidAction
+    $scheme = Get-PalmActiveScheme
+    $state | Add-Member -NotePropertyName powerScheme -NotePropertyValue $scheme -Force
+    foreach ($setting in $PalmPowerSettings) {
+      $value = Get-PalmPowerAcIndex $scheme $setting
+      $state | Add-Member -NotePropertyName $setting.Name -NotePropertyValue $value -Force
+    }
     $state.powerChanged = $true
-    $stateJson = $state | ConvertTo-Json -Depth 5
-    [System.IO.File]::WriteAllText($statePath, $stateJson, (New-Object System.Text.UTF8Encoding($false)))
+    Save-InstallState $state
   }
-  powercfg /change standby-timeout-ac 0 | Out-Null
-  powercfg /change hibernate-timeout-ac 0 | Out-Null
-  # 台式机没有合盖设置，失败不影响其余步骤
-  powercfg /setacvalueindex SCHEME_CURRENT $subButtons $lidAction 0 2>$null | Out-Null
-  powercfg /setactive SCHEME_CURRENT | Out-Null
-  Write-Host ('交流电待机超时 = 永不（原值: ' + $state.standbyAc + '）')
+  Set-PalmPowerSettings $state
+  Write-Host ('已更新交流电设置，原方案与原值已写入 ' + $statePath)
 }
 
-if (-not (Test-Path $statePath)) {
-  $stateJson = $state | ConvertTo-Json -Depth 5
-  [System.IO.File]::WriteAllText($statePath, $stateJson, (New-Object System.Text.UTF8Encoding($false)))
-}
+if (-not (Test-Path -LiteralPath $statePath)) { Save-InstallState $state }
 
 Write-Step '6/6 启动并打印地址'
 if ($NoStart) {

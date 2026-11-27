@@ -1,12 +1,20 @@
 package com.palm.console;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.Color;
+import android.hardware.input.InputManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.text.InputType;
 import android.util.Log;
@@ -24,19 +32,52 @@ import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.CheckBox;
 import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * 平板上的独立壳：全屏 WebView 打开掌上控制台网页，隐藏系统栏、常亮、物理返回键交给页面处理。
- * 地址存在 SharedPreferences，打不开电脑时弹框让用户改，不用重新装包。
+ * 家里优先使用局域网地址，异地连接走已配置的 Tailscale 地址。
  */
 public class MainActivity extends Activity {
     private static final String PREFS = "palm";
     private static final String KEY_URL = "url";
+    private static final String KEY_REMOTE_URL = "remote_url";
+    private static final String KEY_HOME_WIFI = "home_wifi";
     private static final String DEFAULT_URL = "http://192.168.1.100:8787/?app=1";
+    private static final int HOME_WIFI_PERMISSION = 1;
 
     private WebView web;
-    private boolean askUrl;
+    private AlertDialog connectionDialog;
+    private boolean connectionErrorDialog;
+    private final Handler routeHandler = new Handler(Looper.getMainLooper());
+    private final ExecutorService lanProbe = Executors.newSingleThreadExecutor();
+    private ConnectivityManager connectivity;
+    private InputManager inputManager;
+    private final InputManager.InputDeviceListener keyboardDevices = new InputManager.InputDeviceListener() {
+        @Override public void onInputDeviceAdded(int id) { notifyPhysicalKeyboard(); }
+        @Override public void onInputDeviceRemoved(int id) { notifyPhysicalKeyboard(); }
+        @Override public void onInputDeviceChanged(int id) { notifyPhysicalKeyboard(); }
+    };
+    private boolean resumed;
+    private boolean pageFailed;
+    private String requestedUrl;
+    private int routeVersion;
+    private final Runnable checkRoute = () -> chooseConnection(false);
+    private final ConnectivityManager.NetworkCallback wifiChanges = new ConnectivityManager.NetworkCallback() {
+        @Override public void onAvailable(Network network) { scheduleConnection(); }
+        @Override public void onLost(Network network) { scheduleConnection(); }
+    };
+    private final ConnectivityManager.NetworkCallback defaultNetworkChanges = new ConnectivityManager.NetworkCallback() {
+        @Override public void onAvailable(Network network) { scheduleConnection(); }
+        @Override public void onLost(Network network) { scheduleConnection(); }
+    };
     // 平板系统把蓝牙鼠标的“不按键移动”拦在 WebView 外面（见 README），
     // 壳在这里先接住 ACTION_HOVER_MOVE，再归一化交给页面。
     private volatile boolean hoverForward;
@@ -85,26 +126,59 @@ public class MainActivity extends Activity {
 
             @Override
             public void onPageFinished(WebView view, String url) {
-                askUrl = false;
                 hideSystemBars();
+                notifyPhysicalKeyboard();
             }
 
             @Override
             public void onReceivedError(WebView view, WebResourceRequest req, WebResourceError err) {
-                if (req != null && req.isForMainFrame()) {
-                    showUrlDialog();
+                if (req != null && req.isForMainFrame() &&
+                        ConnectionRoutes.sameOrigin(requestedUrl, req.getUrl().toString())) {
+                    pageFailed = true;
+                    scheduleConnection();
                 }
             }
         });
         web.setWebChromeClient(new WebChromeClient());
         web.addJavascriptInterface(new PalmBridge(), "PalmNative");
         setContentView(web);
+        inputManager = getSystemService(InputManager.class);
+        if (inputManager != null) {
+            inputManager.registerInputDeviceListener(keyboardDevices, routeHandler);
+        }
         hideSystemBars();
-        web.loadUrl(prefs().getString(KEY_URL, DEFAULT_URL));
+        connectivity = getSystemService(ConnectivityManager.class);
+        if (connectivity != null) {
+            connectivity.registerNetworkCallback(new NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .build(), wifiChanges);
+            connectivity.registerDefaultNetworkCallback(defaultNetworkChanges);
+        }
     }
 
     private SharedPreferences prefs() {
         return getSharedPreferences(PREFS, MODE_PRIVATE);
+    }
+
+    private static boolean hasExternalKeyboard() {
+        for (int id : InputDevice.getDeviceIds()) {
+            InputDevice device = InputDevice.getDevice(id);
+            if (device != null && !device.isVirtual()
+                    && (Build.VERSION.SDK_INT < 29 || device.isExternal())
+                    && device.supportsSource(InputDevice.SOURCE_KEYBOARD)
+                    && device.getKeyboardType() == InputDevice.KEYBOARD_TYPE_ALPHABETIC) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void notifyPhysicalKeyboard() {
+        if (resumed && web != null) {
+            web.evaluateJavascript("window.palmPhysicalKeyboardChanged&&window.palmPhysicalKeyboardChanged("
+                    + hasExternalKeyboard() + ")", null);
+        }
     }
 
     /** 启动时把输入设备打出来，用来判断华为合成触摸用的是哪个 deviceId。 */
@@ -121,45 +195,175 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void showUrlDialog() {
-        if (askUrl || isFinishing()) {
+    private void scheduleConnection() {
+        routeHandler.removeCallbacks(checkRoute);
+        routeHandler.postDelayed(checkRoute, 600);
+    }
+
+    private void chooseConnection(boolean force) {
+        if (!resumed || web == null || (connectionDialog != null && !connectionErrorDialog)) {
             return;
         }
-        askUrl = true;
-        final EditText input = new EditText(this);
-        input.setInputType(InputType.TYPE_TEXT_VARIATION_URI);
-        input.setText(prefs().getString(KEY_URL, DEFAULT_URL));
-        new AlertDialog.Builder(this)
-                .setTitle("连不上电脑")
-                .setMessage("填电脑的地址，例如 192.168.1.100:8787")
-                .setView(input)
-                .setPositiveButton("连接", (d, w) -> {
-                    String url = normalize(input.getText().toString());
-                    prefs().edit().putString(KEY_URL, url).apply();
-                    askUrl = false;
-                    web.loadUrl(url);
-                })
-                .setNegativeButton("取消", (d, w) -> askUrl = false)
-                .show();
+        int version = ++routeVersion;
+        SharedPreferences settings = prefs();
+        String lan = settings.getString(KEY_URL, DEFAULT_URL);
+        String remote = settings.getString(KEY_REMOTE_URL, "");
+        if (remote.isEmpty()) {
+            loadConnection(lan, force);
+            return;
+        }
+        if (!ConnectionRoutes.isHomeWifi(ConnectionRoutes.currentWifi(this),
+                settings.getString(KEY_HOME_WIFI, ""))) {
+            loadConnection(remote, force);
+            return;
+        }
+        lanProbe.execute(() -> {
+            boolean available = ConnectionRoutes.lanAvailable(lan);
+            routeHandler.post(() -> {
+                if (version == routeVersion && resumed && (connectionDialog == null || connectionErrorDialog)) {
+                    loadConnection(available ? lan : remote, force);
+                }
+            });
+        });
+    }
+
+    private void loadConnection(String url, boolean force) {
+        if (web == null) {
+            return;
+        }
+        if (!force && url.equals(requestedUrl)) {
+            if (pageFailed) {
+                showConnectionDialog(true);
+            }
+            return;
+        }
+        if (connectionErrorDialog && connectionDialog != null) {
+            connectionDialog.dismiss();
+        }
+        requestedUrl = url;
+        pageFailed = false;
+        web.stopLoading();
+        web.loadUrl(url);
+    }
+
+    private EditText addAddress(LinearLayout form, String label, String url, String hint) {
+        TextView name = new TextView(this);
+        name.setText(label);
+        form.addView(name);
+        EditText address = new EditText(this);
+        address.setSingleLine(true);
+        address.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        address.setText(url.replaceFirst("[?&]app=1$", ""));
+        address.setHint(hint);
+        form.addView(address);
+        return address;
+    }
+
+    private void showConnectionDialog(boolean failed) {
+        if (connectionDialog != null || isFinishing()) {
+            return;
+        }
+        SharedPreferences settings = prefs();
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        int inset = Math.round(24 * getResources().getDisplayMetrics().density);
+        form.setPadding(inset, 0, inset, 0);
+        EditText lan = addAddress(form, "局域网地址", settings.getString(KEY_URL, DEFAULT_URL),
+                "192.168.1.100:8787");
+        EditText remote = addAddress(form, "异地地址", settings.getString(KEY_REMOTE_URL, ""),
+                "https://电脑名.网络名.ts.net");
+        CheckBox home = new CheckBox(this);
+        home.setText("将当前 Wi-Fi 设为家里网络");
+        home.setChecked(settings.getString(KEY_HOME_WIFI, "").isEmpty());
+        form.addView(home);
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(failed ? "连不上电脑" : "连接地址")
+                .setView(form)
+                .setPositiveButton("连接", null)
+                .setNegativeButton("取消", null)
+                .create();
+        connectionDialog = dialog;
+        connectionErrorDialog = failed;
+        dialog.setOnDismissListener(ignored -> {
+            if (connectionDialog == dialog) {
+                connectionDialog = null;
+                connectionErrorDialog = false;
+            }
+            hideSystemBars();
+        });
+        dialog.show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(ignored -> {
+            String lanUrl = readAddress(lan, false);
+            String remoteUrl = readAddress(remote, true);
+            if (lanUrl == null || remoteUrl == null) {
+                return;
+            }
+            settings.edit().putString(KEY_URL, lanUrl.isEmpty() ? DEFAULT_URL : lanUrl)
+                    .putString(KEY_REMOTE_URL, remoteUrl).apply();
+            closeConnectionDialog();
+            if (!remoteUrl.isEmpty() && home.isChecked()) {
+                if (!ConnectionRoutes.canReadWifi(this)) {
+                    requestPermissions(new String[] {
+                            Manifest.permission.ACCESS_COARSE_LOCATION,
+                            Manifest.permission.ACCESS_FINE_LOCATION
+                    }, HOME_WIFI_PERMISSION);
+                    return;
+                }
+                rememberHomeWifi();
+            }
+            chooseConnection(true);
+        });
         hideSystemBars();
     }
 
-    private static String normalize(String raw) {
-        String url = raw == null ? "" : raw.trim();
-        if (url.isEmpty()) {
-            return DEFAULT_URL;
+    private void closeConnectionDialog() {
+        AlertDialog dialog = connectionDialog;
+        connectionDialog = null;
+        connectionErrorDialog = false;
+        if (dialog != null) {
+            dialog.dismiss();
         }
-        if (!url.startsWith("http://") && !url.startsWith("https://")) {
-            url = "http://" + url;
+    }
+
+    private static String readAddress(EditText field, boolean remote) {
+        try {
+            return ConnectionRoutes.normalize(field.getText().toString(), remote);
+        } catch (IllegalArgumentException error) {
+            field.setError(remote ? "请输入 Tailscale 的 HTTPS 地址" : "请输入电脑地址");
+            return null;
         }
-        if (url.indexOf("app=1") < 0) {
-            url += (url.indexOf('?') < 0 ? "?" : "&") + "app=1";
+    }
+
+    private void rememberHomeWifi() {
+        String current = ConnectionRoutes.currentWifi(this);
+        if (current.isEmpty()) {
+            Toast.makeText(this, "要识别家里的 Wi-Fi，请连接后开启定位，再保存一次。", Toast.LENGTH_LONG).show();
+            return;
         }
-        return url;
+        prefs().edit().putString(KEY_HOME_WIFI, current).apply();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(request, permissions, results);
+        if (request == HOME_WIFI_PERMISSION) {
+            rememberHomeWifi();
+            chooseConnection(true);
+        }
     }
 
     /** 页面通过 window.PalmNative 控制原生悬停桥；方法名不会被 D8 混淆。 */
     private final class PalmBridge {
+        @JavascriptInterface
+        public boolean hasPhysicalKeyboard() {
+            return hasExternalKeyboard();
+        }
+
+        @JavascriptInterface
+        public void showConnections() {
+            routeHandler.post(() -> showConnectionDialog(false));
+        }
+
         @JavascriptInterface
         public void setHoverMode(final boolean on) {
             hoverForward = on;
@@ -366,19 +570,25 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        resumed = true;
         if (web != null) {
             web.onResume();
+            notifyPhysicalKeyboard();
             // 从后台回来时把界面重新收成纯画面（返回键退过一次全屏的话，这里自动回到沉浸）
             web.evaluateJavascript(
                     "(function(){var c=document.getElementById('view-console');"
                             + "if(c && !c.hidden && window.palmImmersive){window.palmImmersive(true);}return '1';})()",
                     null);
         }
+        scheduleConnection();
         hideSystemBars();
     }
 
     @Override
     protected void onPause() {
+        resumed = false;
+        routeVersion++;
+        routeHandler.removeCallbacks(checkRoute);
         hoverForward = false;
         hoverPending = false;
         if (wheelFilter != null) {
@@ -394,6 +604,16 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (inputManager != null) {
+            inputManager.unregisterInputDeviceListener(keyboardDevices);
+        }
+        if (connectivity != null) {
+            connectivity.unregisterNetworkCallback(wifiChanges);
+            connectivity.unregisterNetworkCallback(defaultNetworkChanges);
+        }
+        routeHandler.removeCallbacksAndMessages(null);
+        lanProbe.shutdownNow();
+        closeConnectionDialog();
         if (wheelFilter != null) {
             wheelFilter.reset();
         }

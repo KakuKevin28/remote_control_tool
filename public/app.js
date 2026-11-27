@@ -21,6 +21,11 @@
     ultra: { w: 1920, q: 78 }
   };
   var ZOOMS = [1, 1.25, 1.5, 2];
+  var MAX_QUEUED_INPUTS = 64;
+  var MAX_TOUCH_CONTACTS = 5;
+  var MODES = ['pad', 'direct', 'touch'];
+  var MODE_LABELS = { pad: '触控板', direct: '直点', touch: '平板触控' };
+  var INPUT_BODY_LIMIT = 60 * 1024;
   var MOVE_INTERVAL = 25;        // 光标移动 40Hz 合批（规格 §8）
   var SCROLL_STEP = 40;          // 双指 40px = 1 格
   var PAD_SENSITIVE = 1.6;       // 触控板相对移动放大倍数
@@ -41,10 +46,20 @@
     viewers: 0,
     cursor: { x: 0.5, y: 0.5 },
     mode: 'pad',
+    preferredMode: 'pad',
     quality: 'auto',
     zoomIndex: 0,
     lastFrame: null,
     frameMs: 0,
+    frameTransfer: null,
+    averageTransfer: null,
+    payloadMbps: null,
+    frameFailures: 0,
+    networkRttMs: null,
+    inputTimes: [],
+    autoQuality: QUALITY.auto.q,
+    autoFps: null,
+    slowStreak: 0,
     fastStreak: 0,
     autoCap: 2560,
     coolUntil: 0,
@@ -65,6 +80,12 @@
     streamToken: 0
   };
   var outbox = [];
+  var inputEncoder = new TextEncoder();
+  var inputEpoch = 0;
+  var heldInputs = new Set();
+  var inputClient = Array.from(window.crypto.getRandomValues(new Uint8Array(16)), function (byte) {
+    return byte.toString(16).padStart(2, '0');
+  }).join('');
   var flushTimer = 0;
   var flushing = false;
   var scrollPend = { dy: 0, timer: 0 };
@@ -95,6 +116,7 @@
     timer: 0,
     lastTapAt: 0
   };
+  var touchContacts = new Map();
   // 华为平板把滚轮合成成一根“压力 1、尺寸 1”的触摸手指；记录这次触摸的累计纵向位移。
   var wheelTouch = { id: null, x: 0, y: 0, y0: 0, totalDy: 0, sent: 0 };
   var ime = { composing: false, prev: '' };
@@ -189,7 +211,32 @@
   // ---------------- 输入发送（40Hz 合批） ----------------
   function sendInput(evt, immediate) {
     if (!state.online) { return; }
-    outbox.push(evt);
+    if (evt.kind === 'keydown') { heldInputs.add('key:' + evt.vk); }
+    if (evt.kind === 'keyup') { heldInputs.delete('key:' + evt.vk); }
+    if (evt.kind === 'down') { heldInputs.add('button:' + evt.button); }
+    if (evt.kind === 'up') { heldInputs.delete('button:' + evt.button); }
+    if (evt.kind === 'touch') {
+      if (evt.phase === 'down') { heldInputs.add('touch:' + evt.id); }
+      if (evt.phase === 'up' || evt.phase === 'cancel') { heldInputs.delete('touch:' + evt.id); }
+      if (evt.phase === 'move') {
+        // 双指移动通常交替到达。只合并最近一组移动，保留每次按下和抬起。
+        for (var i = outbox.length - 1; i >= 0; i -= 1) {
+          var queued = outbox[i];
+          if (queued.kind !== 'touch' || queued.phase !== 'move') { break; }
+          if (queued.id === evt.id) { outbox.splice(i, 1); break; }
+        }
+      }
+    }
+    var previous = outbox[outbox.length - 1];
+    if (evt.kind === 'move' && previous && previous.kind === 'move') {
+      outbox[outbox.length - 1] = evt;
+    } else if (outbox.length < MAX_QUEUED_INPUTS) {
+      outbox.push(evt);
+    } else {
+      resetInput(true);
+      toast('输入连接响应过慢，已清除待发送的操作');
+      return;
+    }
     if (immediate) { flushInput(); }
     else { scheduleFlush(); }
   }
@@ -199,22 +246,50 @@
   }
   function flushInput() {
     if (flushing || !outbox.length) { return; }
-    var batch = outbox.splice(0, outbox.length);
+    var serialized = [];
+    var bytes = 2;
+    var reportTiming = false;
+    for (var i = 0; i < outbox.length; i += 1) {
+      var json = JSON.stringify(outbox[i]);
+      var size = inputEncoder.encode(json).byteLength + (i ? 1 : 0);
+      if (i && bytes + size > INPUT_BODY_LIMIT) { break; }
+      serialized.push(json);
+      if (outbox[i].kind !== 'heartbeat') { reportTiming = true; }
+      bytes += size;
+    }
+    outbox.splice(0, serialized.length);
+    var epoch = inputEpoch;
+    var started = performance.now();
+    var controller = new AbortController();
+    var timeout = setTimeout(function () { controller.abort(); }, 3500);
     flushing = true;
+    function complete() {
+      clearTimeout(timeout);
+      flushing = false;
+      if (epoch !== inputEpoch) {
+        if (outbox.length) { scheduleFlush(); }
+        return false;
+      }
+      return true;
+    }
     fetch('/api/input', {
       method: 'POST',
       credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(batch.length === 1 ? batch[0] : batch),
-      keepalive: true
+      headers: { 'Content-Type': 'application/json', 'X-Palm-Client': inputClient },
+      body: serialized.length === 1 ? serialized[0] : '[' + serialized.join(',') + ']',
+      keepalive: true,
+      signal: controller.signal
     }).then(function (res) {
-      flushing = false;
+      if (!complete()) { return; }
       if (res.status === 401) { handleAuthLoss(); return; }
-      if (res.status === 400 || res.status === 502) { /* 助手短暂离线时丢弃，避免队列无限堆积 */ }
+      if (res.status !== 204) { resetInput(false); return; }
+      if (reportTiming) {
+        state.inputTimes.push(performance.now() - started);
+        if (state.inputTimes.length > 60) { state.inputTimes.shift(); }
+      }
       if (outbox.length) { scheduleFlush(); }
-    }).catch(function () {
-      flushing = false;
-      if (outbox.length > 200) { outbox.length = 0; }
+    }, function () {
+      if (complete()) { resetInput(false); }
     });
   }
   function queueScroll(dy) {
@@ -269,19 +344,19 @@
     if (nativeW && w > nativeW) { w = nativeW; }
     w = Math.max(640, Math.min(maxW, w));
     // 宽度取 8 的倍数：JPEG 的 MCU 是 8 或 16 像素，对齐后编码更快也更清晰
-    return { w: Math.round(w / 8) * 8, q: tier.q };
+    return { w: Math.round(w / 8) * 8, q: state.quality === 'auto' ? state.autoQuality : tier.q };
   }
 
-  // 画面角标直接带延迟和实测帧率，全屏时标题栏会被隐藏，这两个数只能靠角标看
+  // 屏幕上方的状态条在普通和全屏模式共用。
   function latencyText() {
-    var ms = state.host && state.host.latencyMs;
-    return ms == null ? '延迟 —' : '延迟 ' + ms + 'ms';
+    var ms = state.networkRttMs;
+    return ms == null ? '往返 —' : '往返 ' + Math.round(ms) + 'ms';
   }
   function frameText() {
     var last = state.lastFrame;
     var q = 'JPEG q' + (last ? last.q : captureTarget().q);
     var size = last ? last.w + '×' + last.h : '等待画面';
-    return q + ' · ' + size + ' · ' + latencyText() + ' · ' + fpsText();
+    return size + ' · ' + fpsText() + ' · ' + latencyText() + ' · ' + q;
   }
   // 显示实测绘制帧率，而不是助手报的出图率：后者会被我们的节奏带偏
   function fpsText() { return (Number(state.observedFps) || 0).toFixed(1) + 'fps'; }
@@ -301,11 +376,13 @@
 
   // 目标帧率来自后端配置（默认 24）。旧版拿助手实测出图率当节奏，结果前端
   // 拉得越慢、它测出来的 fps 越低、下一帧等得越久，自己把自己锁在 4fps 附近。
-  function targetInterval() {
+  function configuredFps() {
     var fps = Number(state.targetFps) || Number(state.screen.targetFps) || 24;
-    if (!(fps > 0)) { fps = 24; }
-    if (fps < 5) { fps = 5; }
-    if (fps > 30) { fps = 30; }
+    return Math.max(5, Math.min(30, fps));
+  }
+  function targetInterval() {
+    var fps = configuredFps();
+    if (state.quality === 'auto' && state.autoFps) { fps = Math.min(fps, state.autoFps); }
     return Math.round(1000 / fps);
   }
 
@@ -320,45 +397,56 @@
       state.observedFps = state.observedFps ? state.observedFps * 0.7 + inst * 0.3 : inst;
       if (state.observedFps > 60) { state.observedFps = 60; }
     }
-    state.paintTimes.push(now);
-    while (state.paintTimes.length && now - state.paintTimes[0] > 2000) { state.paintTimes.shift(); }
+    state.paintTimes.push({ at: now, transfer: state.frameTransfer });
+    while (state.paintTimes.length && now - state.paintTimes[0].at > 2000) { state.paintTimes.shift(); }
     if (now - (state.lastFpsAt || 0) >= 500) {
       state.lastFpsAt = now;
+      var totals = state.paintTimes.reduce(function (sum, sample) {
+        sum.downloadMs += sample.transfer.downloadMs;
+        sum.decodeMs += sample.transfer.decodeMs;
+        sum.bytes += sample.transfer.bytes;
+        return sum;
+      }, { downloadMs: 0, decodeMs: 0, bytes: 0 });
+      var count = state.paintTimes.length;
+      var span = now - state.paintTimes[0].at;
+      state.averageTransfer = { downloadMs: totals.downloadMs / count, decodeMs: totals.decodeMs / count };
+      state.payloadMbps = span >= 500 ? totals.bytes * 8 / span / 1000 : null;
       updateFootFrame();
       updateFrameChip();
       adaptQuality(now);
     }
   }
 
-  // 自动档先保流畅再谈清晰度：掉到 9fps 以下降一档，稳定超过 22fps 才升回去；
-  // 3 秒观察窗加冷却防抖，手动档不动，用户选了算数。
   function adaptQuality(now) {
-    if (state.quality !== 'auto' || !state.autoInited) { return; }
-    if ((state.framesSeen || 0) < 12 || !(state.observedFps > 0)) { return; }
-    if (now < state.coolUntil) { return; }
-    if (now - (state.lastAdaptAt || 0) < 3000) { return; }
+    if (state.quality !== 'auto' || !state.autoInited || now < state.coolUntil) { return; }
+    var failed = state.frameFailures >= 2;
+    var transfer = state.averageTransfer || state.frameTransfer;
+    if (!failed && ((state.framesSeen || 0) < 12 || !transfer)) { return; }
+    if (now - state.lastAdaptAt < 3000) { return; }
     state.lastAdaptAt = now;
+    var budget = targetInterval();
+    var goal = configuredFps();
+    var nextFps = state.autoFps || goal;
     var nativeW = Math.min(Number(state.screen.nativeW) || Number(state.screen.pixelW) || 1920, 1920);
-    if (state.observedFps < 9) {
-      var lower = Math.max(960, Math.round((state.autoCap * 0.8) / 8) * 8);
-      if (lower < state.autoCap) {
-        state.autoCap = lower;
-        state.coolUntil = now + 8000;
-        state.fastStreak = 0;
-        toast('画面偏卡，已自动降低清晰度', 3000);
-      }
-      return;
+    var slow = failed || state.observedFps < (1000 / budget) * 0.75 || transfer.downloadMs > budget * 0.85;
+    var fast = !slow && state.observedFps >= (1000 / budget) * 0.9 &&
+      transfer.downloadMs < budget * 0.45 && transfer.decodeMs < budget * 0.6;
+    state.slowStreak = slow ? state.slowStreak + 1 : 0;
+    state.fastStreak = fast ? state.fastStreak + 1 : 0;
+
+    if (state.slowStreak >= 2) {
+      if (state.autoQuality > 48) { state.autoQuality -= 8; }
+      else if (nextFps > Math.min(12, goal)) { state.autoFps = Math.max(12, nextFps - 4); }
+      else { state.autoCap = Math.max(Math.min(960, nativeW), Math.round(state.autoCap * 0.8 / 8) * 8); }
+      state.slowStreak = 0;
+      state.coolUntil = now + 6000;
+    } else if (state.fastStreak >= 3) {
+      if (state.autoCap < nativeW) { state.autoCap = Math.min(nativeW, Math.round(state.autoCap * 1.15 / 8) * 8); }
+      else if (nextFps < goal) { state.autoFps = Math.min(goal, nextFps + 4); }
+      else { state.autoQuality = Math.min(QUALITY.auto.q, state.autoQuality + 8); }
+      state.fastStreak = 0;
+      state.coolUntil = now + 12000;
     }
-    if (state.observedFps > 22) {
-      state.fastStreak += 1;
-      if (state.fastStreak >= 2 && state.autoCap < nativeW) {
-        state.autoCap = Math.min(nativeW, Math.round((state.autoCap * 1.15) / 8) * 8);
-        state.fastStreak = 0;
-        state.coolUntil = now + 15000;
-      }
-      return;
-    }
-    state.fastStreak = 0;
   }
 
   // 自动档直接从桌面原生宽度起步（≤1920）：不缩放时助手最快，少了 GDI+ 缩放那 30ms；
@@ -402,17 +490,33 @@
     var failed = false;
     current.then(function (frame) {
       if (!state.streaming || token !== state.streamToken) { return null; }
-      return frame.body.then(decodeImage).then(function (img) {
-        if (!state.streaming || token !== state.streamToken) { return; }
-        paintFrame(img.source, img.width, img.height, frame.q);
-        state.frameMs = Date.now() - started;
-        noteFrameStats();
-        if (img.close) { try { img.close(); } catch (e) { /* 忽略 */ } }
-        if (img.revoke) { URL.revokeObjectURL(img.url); }
+      return frame.body.then(function (transfer) {
+        var decodeStart = performance.now();
+        return decodeImage(transfer.blob).then(function (img) {
+          try {
+            if (!state.streaming || token !== state.streamToken) { return; }
+            state.frameTransfer = {
+              requestMs: frame.requestMs,
+              downloadMs: transfer.downloadMs,
+              decodeMs: performance.now() - decodeStart,
+              bytes: transfer.blob.size
+            };
+            paintFrame(img.source, img.width, img.height, frame.q);
+            state.frameMs = performance.now() - frame.started;
+            state.frameFailures = 0;
+            noteFrameStats();
+          } finally {
+            if (img.close) { img.close(); }
+            if (img.revoke) { URL.revokeObjectURL(img.url); }
+          }
+        });
       });
     }).catch(function (err) {
       failed = true;
+      if (!state.streaming || token !== state.streamToken) { return; }
       if (err && err.status === 401) { handleAuthLoss(); return; }
+      state.frameFailures += 1;
+      adaptQuality(Date.now());
       retryFrame(token, 500);
     }).then(function () {
       if (failed || !state.streaming || token !== state.streamToken) { return; }
@@ -433,6 +537,7 @@
       if (i >= 0) { state.inflight.splice(i, 1); }
     };
     state.inflight.push(entry);
+    var started = performance.now();
     return fetch(url, { credentials: 'same-origin', cache: 'no-store', signal: controller.signal })
       .then(function (res) {
         if (res.status === 401) {
@@ -442,9 +547,12 @@
           throw err;
         }
         if (!res.ok) { drop(); throw new Error('frame ' + res.status); }
-        var body = res.blob();
+        var headersAt = performance.now();
+        var body = res.blob().then(function (blob) {
+          return { blob: blob, downloadMs: performance.now() - headersAt };
+        });
         body.then(drop, drop);
-        return { body: body, q: q.q };
+        return { body: body, q: q.q, started: started, requestMs: headersAt - started };
       }, function (err) {
         drop();
         throw err;
@@ -554,7 +662,7 @@
     if (state.view === 'console') {
       state.online = false;
       state.lastEventAt = 0;
-      releaseHwKeys();
+      resetInput(false);
       renderOffline('与后端的连接断开，正在自动重连…');
     }
   }
@@ -571,7 +679,9 @@
     if (st.system) { state.system = st.system; }
     if (Object.prototype.hasOwnProperty.call(st, 'pendingPower')) { state.pendingPower = st.pendingPower || null; }
     if (typeof st.viewers === 'number') { state.viewers = st.viewers; }
+    var wasOnline = state.online;
     state.online = !!(state.host && state.host.online);
+    if (wasOnline && !state.online) { resetInput(false); }
     renderConsole();
   }
   function renderConsole() {
@@ -588,7 +698,6 @@
         ? state.screen.pixelW + '×' + state.screen.pixelH
         : state.screen.w + '×' + state.screen.h);
     }
-    meta.push(fpsText());
     $('hdr-meta').textContent = meta.join(' · ');
 
     $('hdr-live').classList.toggle('off', !online);
@@ -657,6 +766,8 @@
 
   // ---------------- 视图切换 ----------------
   function showLogin() {
+    resetInput(false);
+    state.online = false;
     state.view = 'login';
     if (immersive.on) { exitImmersive(); }
     stopStreaming();
@@ -834,7 +945,7 @@
     });
   }
   function doPower(action) {
-    requestJSON('/api/power', { method: 'POST', body: { action: action }, timeout: 10000 }).then(function (r) {
+    requestJSON('/api/power', { method: 'POST', body: { action: action }, timeout: 15000 }).then(function (r) {
       if (r.ok && r.data && r.data.ok) {
         state.pendingPower = r.data.pendingPower || null;
         renderPending();
@@ -845,11 +956,11 @@
     }).catch(function () { toast('操作失败，请检查连接'); });
   }
   function cancelPower() {
-    requestJSON('/api/power', { method: 'POST', body: { action: 'cancel' }, timeout: 10000 }).then(function (r) {
+    requestJSON('/api/power', { method: 'POST', body: { action: 'cancel' }, timeout: 15000 }).then(function (r) {
       if (r.ok) {
         state.pendingPower = null;
         renderPending();
-        toast('已取消');
+        toast(r.data && r.data.cancelled === true ? '已取消' : '没有可取消的电源操作');
       } else {
         toast('取消失败');
       }
@@ -891,7 +1002,7 @@
     toastTimer = setTimeout(function () { box.hidden = true; }, ms || 2600);
   }
 
-  // ---------------- 画面手势（触控板 / 直点） ----------------
+  // ---------------- 画面手势（触控板 / 直点 / 平板触控） ----------------
   // 华为 MouseWheelSynthesizer 把滚轮改写成触摸：source 是触摸屏、压力 1.0、尺寸 1.0。
   // 真实手指的 width/height 通常有几十像素，用这两个特征区分，避免吞掉真实触控板手势。
   function wheelTouchCandidate(e) {
@@ -930,7 +1041,7 @@
   }
   function onPadDown(e) {
     if (gestureBlocked(e)) { return; }
-    if (wheelTouchCandidate(e)) {
+    if ((state.mode !== 'touch' || isAppShell()) && wheelTouchCandidate(e)) {
       wheelTouch.id = e.pointerId;
       wheelTouch.x = e.clientX;
       wheelTouch.y = e.clientY;
@@ -1073,19 +1184,50 @@
     pad.mode = 'idle';
   }
 
-  function normPoint(e) {
+  function normPoint(e, insideOnly) {
     var canvas = $('screen-canvas');
     var rect = canvas.getBoundingClientRect();
-    if (!rect.width || !rect.height) { return { x: 0.5, y: 0.5 }; }
-    return {
-      x: clamp01((e.clientX - rect.left) / rect.width),
-      y: clamp01((e.clientY - rect.top) / rect.height)
-    };
+    if (!rect.width || !rect.height) { return insideOnly ? null : { x: 0.5, y: 0.5 }; }
+    var x = (e.clientX - rect.left) / rect.width;
+    var y = (e.clientY - rect.top) / rect.height;
+    if (insideOnly && (x < 0 || x > 1 || y < 0 || y > 1)) { return null; }
+    return { x: clamp01(x), y: clamp01(y) };
+  }
+  function sendTouch(id, phase, point) {
+    sendInput({ kind: 'touch', id: id, phase: phase, x: round4(point.x), y: round4(point.y) }, phase !== 'move');
+  }
+  function onTouchDown(e) {
+    if (state.mode !== 'touch' || state.host.touchInput !== true || !state.hasFrame || e.pointerType !== 'touch' ||
+        gestureBlocked(e) || (isAppShell() && wheelTouchCandidate(e)) ||
+        touchContacts.has(e.pointerId) || touchContacts.size >= MAX_TOUCH_CONTACTS) { return; }
+    var point = normPoint(e, true);
+    if (!point) { return; }
+    var used = new Set(Array.from(touchContacts.values(), function (contact) { return contact.id; }));
+    var id = 1;
+    while (used.has(id)) { id += 1; }
+    try { e.currentTarget.setPointerCapture(e.pointerId); } catch (err) { /* 继续接收画面内的触点 */ }
+    touchContacts.set(e.pointerId, { id: id, point: point });
+    sendTouch(id, 'down', point);
+    e.preventDefault();
+  }
+  function onTouchMove(e) {
+    var contact = touchContacts.get(e.pointerId);
+    if (!contact) { return; }
+    contact.point = normPoint(e);
+    sendTouch(contact.id, 'move', contact.point);
+    e.preventDefault();
+  }
+  function onTouchEnd(e) {
+    var contact = touchContacts.get(e.pointerId);
+    if (!contact) { return; }
+    touchContacts.delete(e.pointerId);
+    sendTouch(contact.id, e.type === 'pointerup' ? 'up' : 'cancel', contact.point);
+    e.preventDefault();
   }
   function onDirectDown(e) {
     // 华为合成的滚轮触摸也会走到直点模式，必须先让 onPadDown 认领，否则会多出一次点击。
     if (wheelTouchCandidate(e)) { return; }
-    if (state.mode !== 'direct' || gestureBlocked(e)) { return; }
+    if (state.mode !== 'direct' || direct.pointerId !== null || gestureBlocked(e)) { return; }
     if (e.pointerType === 'mouse') { return; }
     direct.pointerId = e.pointerId;
     direct.point = normPoint(e);
@@ -1121,6 +1263,7 @@
       sendInput({ kind: 'up', button: 'left' }, true);
       return;
     }
+    if (e.type === 'pointercancel') { return; }
     var dbl = (Date.now() - direct.lastTapAt) < DOUBLE_TAP_MS;
     direct.lastTapAt = Date.now();
     state.cursor.x = p.x;
@@ -1208,6 +1351,7 @@
     mouse.down = false;
     if (!mouse.pending) { sendInput({ kind: 'up', button: 'left' }, true); return; }
     mouse.pending = false;
+    if (e.type === 'pointercancel') { return; }
     var quick = (Date.now() - mouse.downAt) < 900 && mouse.movedPx < TAP_SLOP;
     if (!quick) { return; }
     var p = normPoint(e);
@@ -1262,18 +1406,25 @@
       setCursorHidden(false);
     }
   }
+  function visibleCanvasRectAt(x, y) {
+    var canvas = $('screen-canvas');
+    if (!canvas || !canvas.parentElement) { return null; }
+    var rect = canvas.getBoundingClientRect();
+    var viewport = canvas.parentElement.getBoundingClientRect();
+    if (!rect.width || !rect.height || x < Math.max(rect.left, viewport.left) ||
+        x >= Math.min(rect.right, viewport.right) || y < Math.max(rect.top, viewport.top) ||
+        y >= Math.min(rect.bottom, viewport.bottom)) { return null; }
+    return rect;
+  }
   window.palmHover = function (nx, ny) {
     var inside = false;
     if (state.view === 'console' && state.online && immersive.on && !document.hidden &&
         typeof nx === 'number' && typeof ny === 'number' && nx >= 0 && ny >= 0) {
-      var canvas = $('screen-canvas');
-      var rect = canvas ? canvas.getBoundingClientRect() : null;
       var cx = nx * window.innerWidth;
       var cy = ny * window.innerHeight;
+      var rect = visibleCanvasRectAt(cx, cy);
       var covered = document.querySelector('.sheet:not([hidden]), .modal:not([hidden]), #screen-cover:not([hidden])');
-      if (rect && rect.width > 0 && rect.height > 0 && !covered &&
-          cx >= rect.left - 1 && cx <= rect.right + 1 &&
-          cy >= rect.top - 1 && cy <= rect.bottom + 1) {
+      if (rect && !covered) {
         var now = Date.now();
         if (now - hoverBridge.lastAt >= 33) {
           hoverBridge.lastAt = now;
@@ -1303,15 +1454,10 @@
     if (state.view !== 'console' || !state.online || !immersive.on || document.hidden) { return false; }
     if (typeof dy !== 'number' || !isFinite(dy) || !dy ||
         typeof nx !== 'number' || typeof ny !== 'number' || nx < 0 || ny < 0) { return false; }
-    var canvas = $('screen-canvas');
-    var rect = canvas ? canvas.getBoundingClientRect() : null;
     var covered = document.querySelector('.sheet:not([hidden]), .modal:not([hidden]), #screen-cover:not([hidden])');
     var cx = nx * window.innerWidth;
     var cy = ny * window.innerHeight;
-    if (!rect || rect.width <= 0 || rect.height <= 0 || covered ||
-        cx < rect.left - 1 || cx > rect.right + 1 || cy < rect.top - 1 || cy > rect.bottom + 1) {
-      return false;
-    }
+    if (covered || !visibleCanvasRectAt(cx, cy)) { return false; }
     if (Date.now() - lastDomWheelAt < 250) { return false; }
     var steps = Math.max(1, Math.min(6, Math.round(Math.abs(dy))));
     var signed = dy > 0 ? steps : -steps;
@@ -1335,10 +1481,20 @@
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') { return true; }
     return !!el.isContentEditable;
   }
+  function focusRemoteScreen() {
+    $('screen').focus({ preventScroll: true });
+  }
+  function returnPointerFocus(e) {
+    if (!e.detail || state.view !== 'console') { return; }
+    var control = e.target.closest('button, a, [role="button"]');
+    if (control === document.activeElement && control && !control.closest('.sheet, .modal')) {
+      focusRemoteScreen();
+    }
+  }
   // 页面自己的输入框、按钮和弹层要保留键盘焦点，只有画面区才把按键转给电脑。
-  function uiOwnsKey(e) {
+  function uiOwnsKey(e, vk) {
     if (isEditable(e.target)) { return true; }
-    if ((e.key === 'Enter' || e.key === ' ') && e.target.closest &&
+    if ((vk === 13 || vk === 32) && e.target.closest &&
         e.target.closest('button, a, [role="button"]')) { return true; }
     if (document.querySelector('.sheet:not([hidden]), .modal:not([hidden])')) { return true; }
     return false;
@@ -1362,7 +1518,10 @@
     Object.keys(named).forEach(function (k) { CODE_VK[k] = named[k]; });
   })();
   function keyVk(e) {
+    if (e.code === 'Enter' || e.code === 'NumpadEnter' || e.key === 'Enter' || e.key === 'Return') { return 13; }
+    if (e.code === 'Space' || e.key === ' ' || e.key === 'Spacebar' || e.key === 'Space') { return 32; }
     var vk = e.keyCode || 0;
+    if (vk === 229) { return 0; }
     if (vk >= 1 && vk <= 254) { return vk; }
     if (e.code && CODE_VK[e.code]) { return CODE_VK[e.code]; }
     if (e.key && e.key.length === 1) {
@@ -1373,15 +1532,14 @@
   }
   function onHwKeyDown(e) {
     if (state.view !== 'console' || !state.online) { return; }
-    if (e.isComposing || e.keyCode === 229) { return; }   // 中文组字仍走输入法面板
-    if (uiOwnsKey(e)) { return; }
+    if (e.isComposing) { return; }
+    var vk = keyVk(e);
+    if (!vk || uiOwnsKey(e, vk)) { return; }
     if (immersive.on && e.key === 'Escape') {
       e.preventDefault();
       exitImmersive();
       return;
     }
-    var vk = keyVk(e);
-    if (!vk) { return; }
     e.preventDefault();
     if (!hwKeys.seen) {
       hwKeys.seen = true;
@@ -1398,26 +1556,68 @@
     e.preventDefault();
     sendInput({ kind: 'keyup', vk: vk }, true);
   }
-  // 断线、切后台、失焦都要把按下的键松开，否则电脑上的 Ctrl/Shift 会一直粘住。
-  function releaseHwKeys() {
-    var pending = [];
-    Object.keys(hwKeys.pressed).forEach(function (key) {
-      pending.push({ kind: 'keyup', vk: Number(key) });
-      delete hwKeys.pressed[key];
+  function physicalKeyboardConnected() {
+    var bridge = window.PalmNative;
+    return bridge && typeof bridge.hasPhysicalKeyboard === 'function' ? bridge.hasPhysicalKeyboard() : hwKeys.seen;
+  }
+  window.palmPhysicalKeyboardChanged = function (connected) {
+    if (connected && state.view === 'console' && !$('inputbar').hidden) {
+      closeInputBar();
+      focusRemoteScreen();
+    }
+  };
+  function resetInput(notifyHost) {
+    inputEpoch += 1;
+    var hadInput = heldInputs.size > 0 || flushing || outbox.length > 0;
+    var released = Array.from(heldInputs);
+    heldInputs.clear();
+    hwKeys.pressed = {};
+    mouse.down = false;
+    mouse.pending = false;
+    clearTimeout(direct.timer);
+    direct.pointerId = null;
+    direct.dragging = false;
+    touchContacts.clear();
+    clearTimeout(pad.longTimer);
+    pad.pointers.clear();
+    pad.mode = 'idle';
+    $('pad-surface').classList.remove('dragging');
+    $('pad-overlay').hidden = true;
+    wheelTouchReset();
+    clearTimeout(scrollPend.timer);
+    scrollPend.timer = 0;
+    scrollPend.dy = 0;
+    outbox.length = 0;
+    if (!notifyHost || !hadInput) { return; }
+    if (state.host.inputLease === true) {
+      sendInput({ kind: 'release' }, true);
+      return;
+    }
+    // 首次升级前页面可能已刷新，仍要用旧后端支持的抬起消息。
+    released.forEach(function (item) {
+      var parts = item.split(':');
+      if (parts[0] === 'touch') { return; }
+      var event = parts[0] === 'key' ? { kind: 'keyup', vk: Number(parts[1]) } : { kind: 'up', button: parts[1] };
+      sendInput(event, false);
     });
-    if (!pending.length) { return; }
-    for (var i = 0; i < pending.length; i += 1) { outbox.push(pending[i]); }
     flushInput();
   }
   function bindExternal() {
     document.addEventListener('pointermove', onMouseMove, true);
     document.addEventListener('pointerdown', onMouseDown, true);
     document.addEventListener('pointerup', onMouseUp, true);
+    document.addEventListener('pointercancel', onMouseUp, true);
     document.addEventListener('contextmenu', onContextMenu, true);
     document.addEventListener('wheel', onWheel, { passive: false, capture: true });
     document.addEventListener('keydown', onHwKeyDown, true);
     document.addEventListener('keyup', onHwKeyUp, true);
-    window.addEventListener('blur', releaseHwKeys);
+    window.addEventListener('blur', function () { resetInput(true); });
+    window.addEventListener('pagehide', function () { resetInput(true); });
+    setInterval(function () {
+      if (state.host.inputLease === true && heldInputs.size && !document.hidden) {
+        sendInput({ kind: 'heartbeat' }, true);
+      }
+    }, 1000);
   }
 
   // ---------------- 键盘与文本 ----------------
@@ -1454,6 +1654,12 @@
     });
   }
   function openInputBar() {
+    if (physicalKeyboardConnected()) {
+      closeInputBar();
+      focusRemoteScreen();
+      toast('外接键盘已连接，可直接输入', 2400);
+      return;
+    }
     $('inputbar').hidden = false;
     var box = $('ime-input');
     box.focus();
@@ -1492,37 +1698,56 @@
 
   // ---------------- 模式 / 画质 / 缩放 ----------------
   function setMode(mode) {
-    state.mode = mode === 'direct' ? 'direct' : 'pad';
-    store('mode', state.mode);
+    if (mode === 'touch' && state.host.touchInput !== true) { return; }
+    state.preferredMode = mode;
+    store('mode', state.preferredMode);
     updateModeUI();
   }
   function updateModeUI() {
+    var canTouch = state.host.touchInput === true;
+    var mode = state.preferredMode === 'touch' && !canTouch ? 'pad' : state.preferredMode;
+    if (mode !== state.mode) {
+      resetInput(true);
+      state.mode = mode;
+    }
     all('[data-mode]').forEach(function (btn) {
       var on = btn.dataset.mode === state.mode;
+      if (btn.dataset.mode === 'touch') { btn.disabled = !canTouch; }
       btn.classList.toggle('on', on);
       btn.setAttribute('aria-pressed', on ? 'true' : 'false');
     });
-    var directMode = state.mode === 'direct';
-    $('pad-title-text').textContent = directMode ? '直点区域' : '触控板区域';
-    $('pad-surface').classList.toggle('disabled', directMode || !state.online);
-    $('pad-surface').querySelector('.h1').textContent = directMode ? '直点模式已开启' : '在此滑动，移动电脑鼠标';
-    $('pad-surface').querySelector('.h2').textContent = directMode
-      ? '在上方画面点按 · 按住 1 秒拖拽'
-      : (state.online ? '轻点 左键 · 双指轻点 右键 · 双指滑动 滚动 · 长按 拖拽' : '离线不可操作');
-    $('pad-h1').textContent = directMode ? '直点模式已开启' : '在此滑动，移动电脑鼠标';
-    $('pad-h2').textContent = directMode ? '在上方画面点按 · 按住 1 秒拖拽' : '轻点 左键 · 双指轻点 右键 · 双指滑动 滚动 · 长按 拖拽';
-    $('pad-overlay').hidden = directMode || !state.online || !isLandscape();
+    var padMode = mode === 'pad';
+    var title = padMode ? '在此滑动，移动电脑鼠标' : MODE_LABELS[mode] + '已开启';
+    var instructions = {
+      pad: '轻点 左键 · 双指轻点 右键 · 双指滑动 滚动 · 长按 拖拽',
+      direct: '在电脑画面上点按 · 按住 1 秒拖拽',
+      touch: '在电脑画面上滑动 · 在支持的应用内双指缩放'
+    };
+    $('mode-hint').textContent = canTouch
+      ? '选择平板触控后，可直接在电脑画面上滑动，在支持触控的应用里双指缩放。'
+      : '平板触控需要支持此功能的 Windows 助手。';
+    $('pad-title-text').textContent = padMode ? '触控板区域' : MODE_LABELS[mode];
+    $('pad-surface').classList.toggle('disabled', !padMode || !state.online);
+    $('pad-surface').querySelector('.h1').textContent = title;
+    $('pad-surface').querySelector('.h2').textContent = state.online ? instructions[mode] : '离线不可操作';
+    $('pad-h1').textContent = title;
+    $('pad-h2').textContent = instructions[mode];
+    $('pad-overlay').hidden = !padMode || !state.online || !isLandscape();
     var rail = $('rail-mode');
-    rail.setAttribute('aria-pressed', directMode ? 'true' : 'false');
-    rail.classList.toggle('on', false);
+    var modeLabel = MODE_LABELS[mode];
+    var modeActionLabel = '切换操作模式，当前：' + modeLabel;
+    rail.setAttribute('aria-label', modeActionLabel);
+    var fullscreenMode = $('fs-mode');
+    fullscreenMode.textContent = modeLabel;
+    fullscreenMode.setAttribute('aria-label', modeActionLabel);
     var dots = rail.querySelectorAll('.k i');
     for (var i = 0; i < dots.length; i += 1) {
-      dots[i].classList.toggle('on', directMode ? true : i < 2);
+      dots[i].classList.toggle('on', i === MODES.indexOf(mode));
     }
     var label = rail.childNodes;
     for (var j = 0; j < label.length; j += 1) {
       if (label[j].nodeType === 3 && label[j].textContent.trim()) {
-        label[j].textContent = directMode ? ' 直点 ' : ' 触控板 ';
+        label[j].textContent = ' ' + modeLabel + ' ';
       }
     }
   }
@@ -1536,6 +1761,15 @@
     store('quality', q);
     state.lastFrame = null;
     state.frameMs = 0;
+    state.frameTransfer = null;
+    state.averageTransfer = null;
+    state.paintTimes.length = 0;
+    state.payloadMbps = null;
+    state.frameFailures = 0;
+    state.lastAdaptAt = 0;
+    state.autoQuality = QUALITY.auto.q;
+    state.autoFps = null;
+    state.slowStreak = 0;
     state.fastStreak = 0;
     state.coolUntil = 0;
     // 换档后旧帧率与旧间隔不再代表新档位，重新热身
@@ -1593,7 +1827,7 @@
   // ---------------- 局域网提示 ----------------
   function maybeShowLanTip() {
     if (load('lanTip') === 'off') { return; }
-    if (isPrivateHost(location.hostname)) { return; }
+    if (location.protocol === 'https:' || isPrivateHost(location.hostname)) { return; }
     requestJSON('/api/endpoints', { timeout: 6000 }).then(function (r) {
       if (!r.ok || !r.data || !r.data.lan || !r.data.lan.length) { return; }
       var first = r.data.lan[0];
@@ -1618,8 +1852,16 @@
   // ---------------- 守护轮询 ----------------
   function startWatchdog() {
     if (watchdog) { return; }
+    function probeLatency() {
+      var start = performance.now();
+      requestJSON('/healthz', { timeout: 3000 }).then(function (response) {
+        if (state.view === 'console') { state.networkRttMs = response.ok ? performance.now() - start : null; }
+      }, function () { state.networkRttMs = null; });
+    }
+    probeLatency();
     watchdog = setInterval(function () {
-      if (state.view !== 'console') { return; }
+      if (state.view !== 'console' || document.hidden) { return; }
+      probeLatency();
       if (state.lastEventAt && Date.now() - state.lastEventAt < 8000) { return; }
       requestJSON('/api/state', { timeout: 6000 }).then(function (r) {
         if (r.status === 401) { handleAuthLoss(); return; }
@@ -1651,7 +1893,12 @@
   function bindConsole() {
     var fsExit = $('fs-exit');
     if (fsExit) { fsExit.addEventListener('click', function () { exitImmersive(); }); }
+    var connections = $('more-connections');
+    if (connections && window.PalmNative && typeof window.PalmNative.showConnections === 'function') {
+      connections.hidden = false;
+    }
     document.addEventListener('click', function (e) {
+      returnPointerFocus(e);
       var act = e.target.closest('[data-act]');
       if (act) { handleAct(act.dataset.act); }
       var close = e.target.closest('[data-close]');
@@ -1700,6 +1947,7 @@
       }).catch(function () { toast('重新连接失败'); startStreaming(); });
     });
     $('more-logout').addEventListener('click', function () {
+      resetInput(true);
       requestJSON('/api/logout', { method: 'POST', timeout: 6000 }).finally(function () {
         location.reload();
       });
@@ -1710,10 +1958,18 @@
       store('lanTip', 'off');
     });
     $('ime-close').addEventListener('click', closeInputBar);
+    $('screen').addEventListener('pointerdown', function (e) {
+      if (!gestureBlocked(e)) { focusRemoteScreen(); }
+    }, true);
     $('screen').addEventListener('pointerdown', onDirectDown);
     $('screen').addEventListener('pointermove', onDirectMove);
     $('screen').addEventListener('pointerup', onDirectUp);
     $('screen').addEventListener('pointercancel', onDirectUp);
+    $('screen').addEventListener('pointerdown', onTouchDown);
+    $('screen').addEventListener('pointermove', onTouchMove);
+    $('screen').addEventListener('pointerup', onTouchEnd);
+    $('screen').addEventListener('pointercancel', onTouchEnd);
+    $('screen').addEventListener('lostpointercapture', onTouchEnd);
     bindPad($('screen'));
     bindPad($('pad-surface'));
     bindExternal();
@@ -1725,18 +1981,22 @@
       }
     });
     window.addEventListener('orientationchange', function () { updateModeUI(); fitCanvasBox(); });
-  window.addEventListener('resize', fitCanvasBox);
+    window.addEventListener('resize', fitCanvasBox);
+    if (window.ResizeObserver) {
+      new window.ResizeObserver(fitCanvasBox).observe($('screen-canvas').parentElement);
+    }
     var mq = window.matchMedia('(orientation: landscape) and (min-width: 600px)');
     if (mq.addEventListener) { mq.addEventListener('change', updateModeUI); }
     else if (mq.addListener) { mq.addListener(updateModeUI); }
     document.addEventListener('visibilitychange', function () {
-      if (document.hidden) { releaseHwKeys(); }
+      if (document.hidden) { resetInput(true); }
       else if (state.view === 'console' && !state.streaming) { startStreaming(); }
     });
   }
   function bindIme() {
     var box = $('ime-input');
     box.addEventListener('keydown', function (e) {
+      if (ime.composing || e.isComposing || e.keyCode === 229) { return; }
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
         sendKey(13);
@@ -1766,12 +2026,21 @@
     if (act === 'shortcuts') { openSheet('sheet-keys'); return; }
     if (act === 'power') { openSheet('sheet-power'); return; }
     if (act === 'more') { updateMorePanel(); openSheet('sheet-more'); return; }
-    if (act === 'mode') { setMode(state.mode === 'pad' ? 'direct' : 'pad'); return; }
+    if (act === 'connections' && window.PalmNative && typeof window.PalmNative.showConnections === 'function') {
+      closeLayers(false);
+      window.PalmNative.showConnections();
+      return;
+    }
+    if (act === 'mode') {
+      var modeCount = state.host.touchInput === true ? MODES.length : MODES.length - 1;
+      setMode(MODES[(MODES.indexOf(state.mode) + 1) % modeCount]);
+      return;
+    }
     if (act === 'fullscreen') { toggleImmersive(); }
   }
   // ---------------- 沉浸全屏 ----------------
   // 光调浏览器全屏 API 不够：页面自己的顶栏、工具栏、触控板都还在，画面只占中间一块。
-  // 这里把整套界面收成只剩画面，右上角留一个退出胶囊；浏览器全屏 API 能拿到就一并要，
+  // 这里把整套界面收成画面和顶部状态栏；浏览器全屏 API 能拿到就一并要，
   // 拿不到（WebView 壳里常见）也不影响——那种情况由壳 App 隐掉系统栏。
   var immersive = { on: false, requested: false };
 
@@ -1859,11 +2128,17 @@
   };
   // 排查用：一眼看到当前档位、自适应上限与实测帧率
   window.palmDiag = function () {
+    var inputTimes = state.inputTimes.slice().sort(function (a, b) { return a - b; });
     return {
       view: state.view, quality: state.quality, autoCap: state.autoCap,
       frameMs: Math.round(state.frameMs || 0), framesSeen: state.framesSeen || 0,
       observedFps: Math.round((state.observedFps || 0) * 10) / 10,
-      targetFps: state.targetFps,
+      targetFps: state.targetFps, effectiveFps: Math.round(1000 / targetInterval()),
+      autoQuality: state.autoQuality, tabletRttMs: state.networkRttMs,
+      helperRttMs: state.host.latencyMs, transfer: state.frameTransfer,
+      payloadMbps: state.payloadMbps == null ? null : Math.round(state.payloadMbps * 10) / 10,
+      inputAckP95Ms: inputTimes.length ? Math.round(inputTimes[Math.ceil(inputTimes.length * 0.95) - 1]) : null,
+      inputSamples: inputTimes.length, queuedInputs: outbox.length,
       pending: !!state.pendingFrame, inflight: state.inflight.length,
       last: state.lastFrame, fps: state.screen.fps, immersive: immersive.on,
       fused: document.body.classList.contains('is-fused'),
@@ -1878,7 +2153,7 @@
   // ---------------- 偏好恢复与启动 ----------------
   function restorePrefs() {
     var mode = load('mode');
-    state.mode = mode === 'direct' ? 'direct' : 'pad';
+    state.preferredMode = mode === 'direct' || mode === 'touch' ? mode : 'pad';
     var q = load('quality');
     state.quality = QUALITY[q] ? q : 'auto';
     var z = Number(load('zoom'));

@@ -3,16 +3,21 @@ node_modules/
 native/dist/
 native/**/bin/
 native/**/obj/
+test/native/bin/
+test/native/obj/
 *.user
 
 # 本机配置、日志与会话
 config.json
+config.json.*.tmp
 data/
+/certs/
 *.log
 logs/
 
 # 安装状态（卸载脚本据此还原电源策略）
 scripts/.install-state.json
+scripts/.install-state.json.tmp
 
 # 工具产物
 .dsh-tool-vision/

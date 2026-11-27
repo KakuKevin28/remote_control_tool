@@ -32,7 +32,7 @@ scripts/         安装 / 卸载 / 设口令 / 打 APK
   build-android.ps1      用便携工具链出 APK
   fetch-android-tools.ps1 一次性下载 JDK 与 Android SDK 到 tools/
 tools/           便携构建工具链（JDK 21、build-tools 34、android-34、r8.jar），不入库
-test/            node:test 单测（21 个用例）
+test/            Node 单测与原生助手、电源脚本回归测试
 docs/            规格、契约、任务、工程约定（实现依据）
 design-preview/  三张效果图，只读参考
 verify/          验收截图（Edge 无头 + 平板真机实拍）与 tablet-drive-report.json
@@ -66,8 +66,22 @@ powershell -ExecutionPolicy Bypass -File scripts\uninstall.ps1   # 全量还原
 
 `install.ps1` 做六件事：写配置 → 编译助手 → 注册计划任务（**仅用户登录时运行 + 最高权限**，
 否则进程落到 session 0 会截出黑屏）→ 加 8787 私有网络防火墙规则 → 关掉睡眠/休眠/合盖
-（改动前的值记在 `scripts/.install-state.json`，卸载时原地还原）→ 启动并打印访问地址。
+（原电源方案 GUID 和交流电设定记在 `scripts/.install-state.json`，卸载时还原到原方案）→ 启动并打印访问地址。
+计划任务用 PalmHost 的图形启动器在 Windows 登录时静默启动后端。双击任务栏通知区域的 PalmConsole 图标可打开本机窗口，查看或复制平板地址、打开网页登录和设置访问口令。关闭或最小化窗口后，远控继续运行。右键托盘图标选择「退出掌上控制台」会停止服务并断开平板。双击桌面快捷方式可重新启动。退出只影响当前 Windows 登录，下次登录会照常自启。失败后每分钟重试，最多连续重试五次，同时每五分钟补启动，运行中的实例会被保留。电脑未登录、锁屏或睡眠时无法控制桌面。
+旧版安装记录如果缺少原方案和休眠超时，卸载会保留记录并提示手动核对电源设置。
 `uninstall.ps1` 按记录还原电源策略、删任务、删规则、停进程；**不会删** `config.json` 和日志。
+
+## 升级与回滚
+
+已安装计划任务时，用管理员 PowerShell 运行以下命令。升级前可用 `-WhatIf` 查看操作。升级会先构建独立版本，再切换现有计划任务，登录拉取一帧作为验收。验证失败会恢复原入口。切换期间控制台会短暂断开。
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/upgrade.ps1 -WhatIf
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/upgrade.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/upgrade.ps1 -Rollback
+```
+
+版本位于 `data/releases/`，共用项目根的配置和会话。第一次升级的回滚目标是旧计划任务入口，仍指向当前源码目录。此后的回滚目标为独立版本。HTTPS 服务升级时加 `-ProbeOrigin https://<证书匹配的本机名称>:<端口>`。升级命令沿用已有防火墙规则和电源设置。
 
 ## 配置
 
@@ -83,9 +97,11 @@ powershell -ExecutionPolicy Bypass -File scripts\uninstall.ps1   # 全量还原
 }
 ```
 
-口令是 scrypt（N=16384, r=8, p=1, keylen=64）；`node scripts/set-password.js <口令>` 只改哈希。
+口令是 scrypt（N=16384, r=8, p=1, keylen=64）；可在 PalmConsole 本机窗口设置访问口令，保存后旧会话立即失效。也可用 `node scripts/set-password.js <口令>` 从命令行修改，重启后端后生效。升级到新版会话格式时也需要重新登录一次。
 `capture.width/quality` 是请求没带参数时的默认值，前端按档位在请求里带 `w`/`q`，后端夹在 640–2560 宽、30–90 质量之间；
-`capture.fps` 是目标帧率（夹在 5–30），前端按 1000/fps 排抓帧节奏。档位见下面的「画面清晰度」与「画面帧率」。
+跨设备连接需要加密时，在 `config.json` 的 `tls` 中填入 `certPath` 和 `keyPath`，路径相对于配置文件目录。平板访问的 HTTPS 主机名或 IP 必须匹配证书，且平板需信任证书签发方。带 TLS 时只监听 HTTPS，并设置 Secure Cookie。`tls: null` 保留局域网 HTTP。初次安装默认只放行本地子网，可用 `-RemoteAddress` 指定平板 IP 或网段。已有防火墙规则可在 Windows 管理工具中收窄。
+
+`capture.fps` 是目标帧率（默认 24，夹在 5–30），前端按 1000/fps 排抓帧节奏。档位见下面的「画面清晰度」与「画面帧率」。
 
 ## 接口一览
 
@@ -121,7 +137,7 @@ powershell -ExecutionPolicy Bypass -File scripts\uninstall.ps1   # 全量还原
 - **键盘**：按下发 `keydown`、抬起发 `keyup`，所以 Shift/Ctrl 组合、按住连发、Ctrl+C 都是真的按键。
   焦点在页面自己的输入框（口令框、输入法文本框）时不转发；有弹层打开时不转发（Esc 仍用来关弹层）；
   中文组字过程中不转发。
-- **防粘键**：断线、切后台、窗口失焦时，把还没抬起的键补发 `keyup`，否则电脑上的 Ctrl/Shift 会一直按住。
+- **防粘键**：切后台或失焦时，页面会主动释放键盘和鼠标按钮。失联时 Windows 助手会在最后一次心跳后约 5–6 秒释放。
 - 首次检测到外部鼠标 / 键盘各弹一次提示，之后不再打扰。
 
 ### 平板浏览器里的鼠标：为什么必须按住拖动
@@ -180,8 +196,7 @@ EMUI 只是不把悬停交给 WebView 的网页层，`Activity.dispatchGenericMo
 - 自动档的抓图宽度 = 画面显示宽度 × 像素比（DPR 最多按 2 算），再夹到自动上限、电脑桌面宽度和 2560 之间。横向平板
   1120 宽会算出 2240，夹到 1920——**直接抓原生分辨率、跳过缩放反而最快**：助手省掉把 32bpp 桌面缩成 24bpp 的
   30ms 左右，实测空闲时抓 1920 用 27ms，抓 1536 要 41ms。竖屏 736 宽时按 1472 抓，帧更小。
-- 自动档同时兼顾流畅：实测绘制帧率连续低于 9fps，就把自动上限乘 0.8（最低 960，冷却 8 秒，弹一次「画面偏卡，已自动降低清晰度」）；
-  稳定高于 22fps 时每 3 秒评估一次，连续两次达标才乘 1.15 往上探，最多回到电脑桌面宽度，冷却 15 秒防抖。手动档不参与。
+- 自动档每 3 秒观察绘制帧率、下载和解码耗时。持续跟不上时依次降低 JPEG 质量、目标帧率与分辨率。稳定后逐步恢复。手动档保持用户选择。
 - 平板上 canvas 只有 1120 CSS 宽（设备像素 2800），1920 的帧仍要放大 1.46 倍显示；但电脑桌面本身只有 1920，
   再抓大也只是插值，没有更多信息。所以 1920 是这套 1080p 桌面的上限，比原来的 1280 清楚一档半。
 
@@ -195,7 +210,7 @@ EMUI 只是不把悬停交给 WebView 的网页层，`Activity.dispatchGenericMo
 - **目标帧率由后端配置**：`capture.fps` 默认 24（夹 5–30），前端按 1000/24 ≈ 42ms 排节奏，不再看助手的自测值。
 - **两帧在飞**：当前帧还在下载 / 解码 / 绘制时，下一帧的抓图请求已经发出，电脑抓图、Wi-Fi 传输、平板解码三段时间重叠。
   助手每帧抓屏 + 编码约 30–45ms，所以实际绘制落在 22–26fps。
-- **实测帧率**（页面真正画出来的帧，0.7/0.3 滑动平均）显示在顶栏和画面右上角角标，全屏沉浸时顶栏隐藏、角标仍显示「延迟 · fps」；`window.palmDiag()` 里也有 `observedFps`；
+- **诊断**：角标显示平板到后端的往返和绘制帧率。浏览器控制台运行 `window.palmDiag()` 可查看助手往返、请求到响应头、下载、解码、每帧字节、画面带宽估算及最近 60 批输入确认耗时的 P95。
   `/api/state` 的 `fps` 是助手自测出图率，只作诊断。
 - 断线、切后台、退出登录时会中止所有在飞的请求；每帧只在分辨率变化时重排 canvas，解码优先 `createImageBitmap`。
 
@@ -246,7 +261,8 @@ tools/                       便携工具链（JDK 21 + build-tools 34 + android
 
 - 壳做五件事：全屏 WebView 打开 `http://<电脑>:8787/?app=1`、隐系统栏、屏幕常亮、返回键先退沉浸再退 App，
   以及把 `ACTION_HOVER_MOVE` 转给页面的 `window.palmHover`（全屏鼠标融合）。
-- 连不上电脑时弹框改地址（自动补 `http://` 和 `app=1`），换 IP 不用重装包；`onResume` 回前台时若在控制台会自动回沉浸。
+- 平板 App 的「连接地址」可以保存局域网地址及 Tailscale 的 HTTPS 地址。把当前 Wi-Fi 设为家里网络后，App 会在该网络下优先使用可用的局域网地址，换到其他网络时会切到 Tailscale。Android 需要仅使用 App 时的精确位置权限来读取已保存 Wi-Fi 的名称及网络 ID。两个地址首次使用时分别登录。
+- 连不上电脑时也能在弹窗中修改地址。App 回到前台会重新检查连接，并恢复沉浸视图。
 - 构建：先跑一次 `scripts/fetch-android-tools.ps1`（下 JDK 与 SDK 到 `tools/`，约 430 MB），以后只跑
   `scripts/build-android.ps1` 出 APK；装：`adb install -r native\dist\PalmConsole.apk`。
 - 不用 PWA 的原因：局域网是 HTTP，平板 `isSecureContext` 为 false，Service Worker 和「添加到主屏」的独立窗口都不可用，
@@ -257,7 +273,12 @@ tools/                       便携工具链（JDK 21 + build-tools 34 + android
 
 ```powershell
 node --test
+dotnet run --project test/native/NativeRegression.csproj
+powershell -NoProfile -ExecutionPolicy Bypass -File test/power-settings.test.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File test/upgrade.test.ps1
 ```
+
+原生助手和 PowerShell 回归测试使用替身验证倒计时、按键释放与电源设置还原。
 
 Node 24.16 不接受目录参数——`node --test test/` 会报 `Cannot find module`，所以统一用 `node --test`。
 覆盖口令哈希格式、盐随机、坏哈希不抛异常、5 次失败锁定与解锁、失败计数清零、会话生命周期、
@@ -341,10 +362,9 @@ Node 24.16 不接受目录参数——`node --test test/` 会报 `Cannot find mo
   （失败会把电脑锁住且无法自动解锁）。本机屏保开着（200 分钟、勾了「恢复时显示登录屏幕」），
   纯观看超过这个时长仍会锁，这一段助手管不到。
 - **`install.ps1` / `uninstall.ps1`**：语法解析通过，但没有在管理员会话里真跑过（会改计划任务、防火墙和电源策略）。
-- **公网 / Tailscale / HTTPS**：只做了局域网 HTTP。
+- **跨网络 / Tailscale**：华为平板切到另一张 Wi-Fi 后，App 自动打开私有 HTTPS 地址，登录后收到电脑画面。平板切回家里 Wi-Fi 后自动恢复局域网访问。
 - **壳 App 只在这台 TGR-W10（Android 12 / EMUI）上装过**：其它品牌、其它 Android 版本的系统栏与返回键行为没验证。
-- **自动降档**：现在按实测绘制帧率判断（低于 9fps 降、高于 22fps 升），正常 22–26fps 不会触发；
-  只有把平板放到很差的网络（2.4G Wi-Fi、手机热点）才会走到，这条分支没在真实慢网里验过。
+- **自动降档**：已通过合成慢速样本测试，尚待用平板实测弱网。
 - **平板物理鼠标的手动操作**：平板接着 LOGI M240，已在壳 App 全屏里用实体鼠标验证「不按键移动即控制电脑光标」，
   页面隐藏本地箭头、电脑光标连续跟随；系统层仍不允许注入鼠标事件（`input mouse` 报 `INJECT_EVENTS permission`、
   `sendevent` 被 SELinux 拒绝），所以普通浏览器里的鼠标断言仍是 CDP 派发同形 `pointerType:"mouse"` 事件跑出来的。
@@ -359,7 +379,7 @@ Node 24.16 不接受目录参数——`node --test test/` 会报 `Cannot find mo
 | 能登录、画面全黑 | 助手是否截到的是锁屏/登录界面；看 `%LOCALAPPDATA%\PalmHost\palmhost.log` |
 | 顶栏「离线」 | 助手进程崩了；后端会在 3 秒后重启它，连续 5 次失败才标离线，日志里有原因 |
 | 点不准 / 偏移一半 | 缩放或 DPI 变了（`/display` 的 `scale` 应是 1.25、`virtual` 应是 1920×1080）；助手必须 per-monitor-v2 |
-| 改完口令还是旧口令 | 口令改的是 `config.json`，要重启后端 |
+| 改完口令还是旧口令 | 重启后端使新口令生效，已登录的设备需重新登录 |
 | 外接鼠标不按键时不动 | 先确认是不是用壳 App 并已全屏：浏览器里华为平板不派发悬停（`(pointer:fine)` 为 false），只能按住拖动；壳 App 全屏应看到 `body.is-fused`、画面本地箭头消失，`palmDiag` 的 `hoverCount` 会增长 |
 | 壳 App 全屏了，鼠标还是不动 | 看 `palmDiag.nativeBridge` 是否为 true、`hoverCount` 是否增长；logcat 过滤 `PalmHover`。没有日志说明 Activity 没收到悬停，检查是否真的进了沉浸、指针是否在画面内 |
 | 重启电脑后要重新登录 | 正常不会再要求；先确认 `data/sessions.json` 没被删、平板没清 App 数据、会话未超过 30 天。清掉后需要重新登录一次 |
@@ -375,7 +395,7 @@ Node 24.16 不接受目录参数——`node --test test/` 会报 `Cannot find mo
 
 - 会话哈希落盘在 `data/sessions.json`，后端重启不丢；登录失败计数仍在内存，重启后清零。
 - 令牌通过命令行参数传给助手，本机其他用户能在进程列表里看到——这是台单人电脑，可接受；多用户环境要改成环境变量。
-- 只做局域网 HTTP：外网访问必须自己套 Tailscale/WireGuard + HTTPS。
+- 默认部署用于局域网。共享网络建议启用 HTTPS 并限定允许访问的设备。
 - 关机/重启靠系统 `shutdown.exe` 计时（助手退出倒计时也照常生效），睡眠靠 `SetSuspendState` + 自己的计时器。
 - 壳 App 是 WebView 包页面，不是原生重写：省事、改页面不用重装 APK，代价是启动时要等网页加载完才出画面。
 - APK 只给自用，调试证书签名；换电脑后要在 App 的弹框里改地址（页面里也能改），不用重新打包。

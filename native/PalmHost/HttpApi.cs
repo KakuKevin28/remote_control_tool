@@ -81,6 +81,8 @@ internal sealed class HttpApi : IDisposable
                         ts = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
                         pid = Environment.ProcessId,
                         awake = AwakeKeeper.Active,
+                        inputLease = true,
+                        touchInput = input.TouchAvailable,
                     });
                     return;
 
@@ -98,6 +100,11 @@ internal sealed class HttpApi : IDisposable
 
                 case ("POST", "/input"):
                     await InputAsync(context);
+                    return;
+
+                case ("POST", "/input/release-all"):
+                    input.ReleaseAll();
+                    await JsonAsync(response, 200, new { ok = true });
                     return;
 
                 case ("POST", "/power"):
@@ -155,7 +162,12 @@ internal sealed class HttpApi : IDisposable
 
         var body = await ReadBodyAsync(context.Request);
         using var document = ParseJson(body);
-        input.Apply(document.RootElement);
+        var controller = context.Request.Headers["X-Palm-Controller"];
+        if (controller is not null && (controller.Length != 64 || !controller.All(Uri.IsHexDigit)))
+        {
+            throw new BadInputException("invalid input controller");
+        }
+        input.Apply(document.RootElement, controller ?? "local");
         await JsonAsync(context.Response, 200, new { ok = true });
     }
 

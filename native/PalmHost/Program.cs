@@ -5,6 +5,15 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        if (args.Length > 0 && args[0] == "--backend") return BackgroundBackend.Run(args[1..]);
+        if (args.Length == 0 || args[0] == "--show")
+        {
+            var config = File.Exists(TrayPause.BundledConfigPath) ? TrayPause.BundledConfigPath : TrayPause.ConfigPath;
+            var showPort = args.Length > 1 && int.TryParse(args[1], out var value) ? value : TrayPause.ReadHelperPort(config);
+            return TrayApp.RequestWindow(showPort);
+        }
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
         if (!TryParse(args, out var port, out var token))
         {
             Console.Error.WriteLine("Usage: PalmHost --port <port> --token <token>");
@@ -14,14 +23,16 @@ internal static class Program
         AwakeKeeper.Start();
         try
         {
-            using var power = new PowerManager();
+            var powerState = Path.Combine(Path.GetDirectoryName(Log.FilePath)!, $"pending-power-{port}.json");
+            using var power = new PowerManager(powerState);
             using var screen = new ScreenCapture();
-            using var api = new HttpApi(port, token, screen, new InputInjector(), power);
+            using var input = new InputInjector();
+            using var api = new HttpApi(port, token, screen, input, power);
 
             // 先起 HTTP，再进消息循环：托盘只是外壳，按钮和接口都不依赖它。
             api.Start();
 
-            using var tray = new TrayApp(Log.FilePath);
+            using var tray = new TrayApp(port);
             tray.Run();
             return 0;
         }

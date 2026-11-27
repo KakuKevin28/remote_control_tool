@@ -4,12 +4,12 @@
    目标只有两个：主屏图标点开后秒开、断网时至少能显示登录页。
    为什么不缓存 /api/：画面与状态必须是实时的，缓存一帧旧画面比空白更糟。 */
 
-var CACHE = 'palm-console-v2';
+var CACHE = 'palm-console-v8';
 var SHELL = [
   './',
   './index.html',
-  './app.css',
-  './app.js',
+  './app.css?v=8',
+  './app.js?v=8',
   './manifest.webmanifest',
   './icon-192.png',
   './icon-512.png'

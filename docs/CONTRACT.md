@@ -32,7 +32,7 @@ HTTP 用 `node:http`，事件推送用 SSE，画面用 JPEG 轮询，输入用 P
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/health` | `{"ok":true,"ts":1727337600123,"pid":1234,"awake":true}` |
+| GET | `/health` | `{"ok":true,"ts":1727337600123,"pid":1234,"awake":true,"inputLease":true,"touchInput":true}` |
 | GET | `/system` | 见下 |
 | GET | `/display` | 见下 |
 | GET | `/screen?w=1280&q=55` | 返回 `image/jpeg` 字节，含鼠标指针 |
@@ -57,7 +57,7 @@ HTTP 用 `node:http`，事件推送用 SSE，画面用 JPEG 轮询，输入用 P
  "virtual":{"x":0,"y":0,"w":1536,"h":864}}
 ```
 
-### 输入消息（POST /input，body 为单个对象）
+### 输入消息（POST /input，body 为单个对象或有序数组）
 
 坐标一律**归一化 0..1**（相对虚拟桌面），助手换算成像素；服务端与前端不关心实际分辨率。
 
@@ -70,6 +70,9 @@ HTTP 用 `node:http`，事件推送用 SSE，画面用 JPEG 轮询，输入用 P
 {"kind":"key","vk":27}
 {"kind":"keydown","vk":17}
 {"kind":"keyup","vk":17}
+{"kind":"touch","id":1,"phase":"down","x":0.5,"y":0.5}
+{"kind":"heartbeat"}
+{"kind":"release"}
 {"kind":"combo","keys":[17,67]}
 {"kind":"text","text":"你好"}
 ```
@@ -77,7 +80,9 @@ HTTP 用 `node:http`，事件推送用 SSE，画面用 JPEG 轮询，输入用 P
 - `scroll.dy` 正数向上、负数向下；一格 = 1。
 - `key` 用 Windows 虚拟键码；`combo` 按序按下、逆序松开。
 - `keydown` / `keyup` 是**真按下、真抬起**（vk 1..254），用于外接键盘的连发、Shift 组合与快捷键；
-  页面在断线、切后台、失焦时必须给按下的键补发 `keyup`，否则电脑上的 Ctrl/Shift 会粘住。
+  助手每批最多接受 64 个消息和 64 KiB。Node 会按这两个限制分批，保持原顺序。
+  浏览器通过 `X-Palm-Client` 标识页面，Node 将登录会话与页面标识绑定为助手使用的 `X-Palm-Controller`。持有键、鼠标按钮或触点时页面每秒发送 `heartbeat`，失焦和切后台发送 `release`。助手在上次续期约 5–6 秒后释放超时的输入。
+- `touch` 将最多五个触点转为 Windows 触控。每根手指使用独立的 `id`（1..5），按 `down`、若干 `move`、`up` 或 `cancel` 的顺序发送。抬起和取消采用该触点最近成功送到 Windows 的坐标。一次手势由一个页面持有，`host.touchInput` 为真时才可使用。
 - `text` 必须是完整字符串，助手用 `SendInput` + `KEYEVENTF_UNICODE` 逐字符送出，支持中文与 emoji。
 - 成功 `{"ok":true}`；非法 `400 {"ok":false,"error":"bad input: ..."}`。
 
@@ -109,20 +114,20 @@ HTTP 用 `node:http`，事件推送用 SSE，画面用 JPEG 轮询，输入用 P
 {"action":"cancel"}
 ```
 - `shutdown` / `restart` / `sleep` 延迟执行（默认 60 秒），期间 `pendingPower` 非空，可被 `cancel` 撤销。
-- `lock` 立即执行、无撤销。`cancel` 无任务时返回 `{"ok":true,"cancelled":false}`。
+- `lock` 立即执行、无撤销。待执行的关机和重启在助手重启后仍可取消。`cancel` 返回 `cancelled` 表明是否确实取消了动作。
 
 ## 三、Node 后端 API
 
-会话用 HttpOnly Cookie `palm_sid`（默认 30 天）；`remember:false` 时不下发 `Max-Age`，服务端 12 小时过期。会话 token 只以 SHA-256 哈希落盘到 `data/sessions.json`，后端重启后仍有效。口令哈希在 `config.json` 的 `passwordHash`（scrypt）。
+会话用 HttpOnly Cookie `palm_sid`（默认 30 天）；`remember:false` 时不下发 `Max-Age`，服务端 12 小时过期。会话 token 只以 SHA-256 哈希落盘到 `data/sessions.json`，后端重启后保留与当前口令版本匹配的会话。口令哈希在 `config.json` 的 `passwordHash`（scrypt）。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | POST | `/api/login` | `{password,remember?}` → `{ok:true,name,remember}`；`remember` 默认 true，false 时只发浏览器会话 Cookie；同一 IP 连续失败 5 次锁 5 分钟 → 429 |
-| POST | `/api/logout` | 销毁服务端会话并清 Cookie；复制走的旧 token 同时失效 |
+| POST | `/api/logout` | 销毁服务端会话、清除 Cookie，并关闭该会话的状态流 |
 | GET | `/api/state` | 见下，需登录 |
 | GET | `/api/screen.jpg?w=&q=` | 单帧 JPEG，需登录，`Cache-Control: no-store` |
 | POST | `/api/input` | 单个输入消息或数组（批量），鉴权后转发，成功 `204` |
-| POST | `/api/power` | `{action,delaySec}` → `{ok,pendingPower}` |
+| POST | `/api/power` | `{action,delaySec}` → `{ok,pendingPower}`，`cancel` 响应另含 `cancelled` |
 | GET | `/api/endpoints` | 见下 |
 | GET | `/api/events` | SSE 事件流，需登录 |
 | GET | `/healthz` | `{"ok":true}`，免登录，用于探测入口是否可达 |
@@ -130,7 +135,7 @@ HTTP 用 `node:http`，事件推送用 SSE，画面用 JPEG 轮询，输入用 P
 `/api/state`：
 ```json
 {"ok":true,
- "host":{"online":true,"name":"OMEN-15","latencyMs":12,"error":null},
+ "host":{"online":true,"name":"OMEN-15","latencyMs":12,"touchInput":true,"error":null},
  "screen":{"w":1536,"h":864,"scale":1.25,"fps":2.5,"targetFps":24,"quality":55},
  "system":{"batteryPercent":100,"charging":true,"foregroundTitle":"未命名 - 记事本","uptimeSec":74521,"sessionLocked":false},
  "pendingPower":null,"viewers":1}

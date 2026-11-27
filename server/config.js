@@ -4,6 +4,7 @@
 // 这样用户先起服务再设口令也不会崩。
 
 const fs = require('node:fs');
+const { randomUUID } = require('node:crypto');
 const path = require('node:path');
 
 const { clampFps, FPS } = require('./capture-tiers');
@@ -12,6 +13,8 @@ const ROOT = path.resolve(__dirname, '..');
 const CONFIG_PATH = process.env.PALM_CONFIG
   ? path.resolve(process.env.PALM_CONFIG)
   : path.join(ROOT, 'config.json');
+
+const DATA_DIR = process.env.PALM_DATA_DIR ? path.resolve(process.env.PALM_DATA_DIR) : path.join(ROOT, 'data');
 
 const DEFAULTS = Object.freeze({
   port: 8787,
@@ -43,6 +46,7 @@ function load() {
     port: positiveInt(source.port, DEFAULTS.port),
     bindHost: typeof source.bindHost === 'string' && source.bindHost ? source.bindHost : DEFAULTS.bindHost,
     passwordHash: typeof source.passwordHash === 'string' ? source.passwordHash : DEFAULTS.passwordHash,
+    tls: source.tls ?? null,
     helper: Object.assign({}, DEFAULTS.helper, source.helper && typeof source.helper === 'object' ? source.helper : {}),
     capture: Object.assign({}, DEFAULTS.capture, source.capture && typeof source.capture === 'object' ? source.capture : {})
   };
@@ -53,11 +57,17 @@ function load() {
   // 目标帧率：缺省/非法回落 24，越界夹到 5–30
   config.capture.fps = clampFps(config.capture.fps);
 
-  return { config, configPath: CONFIG_PATH, root: ROOT };
+  return { config, configPath: CONFIG_PATH, root: ROOT, dataDir: DATA_DIR };
 }
 
 function save(config) {
-  fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2) + '\n', 'utf8');
+  const temporary = CONFIG_PATH + '.' + randomUUID() + '.tmp';
+  try {
+    fs.writeFileSync(temporary, JSON.stringify(config, null, 2) + '\n', { flag: 'wx' });
+    fs.renameSync(temporary, CONFIG_PATH);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
 }
 
 function helperExe(config) {

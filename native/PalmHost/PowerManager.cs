@@ -1,19 +1,45 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text.Json;
 
 namespace PalmHost;
 
-// 电源动作分两类：锁屏立即生效；关机/重启/睡眠排队等 delaySec 秒，期间可被 cancel 撤销。
 internal sealed class PowerManager : IDisposable
 {
     private const int DefaultDelaySec = 60;
     private const int MaxDelaySec = 24 * 3600;
+    private const int NoShutdownInProgress = 1116;
+    private const int ShutdownToolTimeoutMs = 5000;
 
     private readonly object gate = new();
+    private readonly string statePath;
+    private readonly Func<string, int> runShutdown;
     private System.Threading.Timer? timer;
     private PendingPower? pending;
 
     internal sealed record PendingPower(string Action, long ExecuteAt);
+
+    internal PowerManager(string statePath, Func<string, int>? runShutdown = null)
+    {
+        this.statePath = statePath;
+        this.runShutdown = runShutdown ?? RunShutdownTool;
+        try
+        {
+            var entry = JsonSerializer.Deserialize<PendingPower>(File.ReadAllText(statePath));
+            var remaining = entry?.ExecuteAt - DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            if (entry is { Action: "shutdown" or "restart" } && remaining is > 0 and <= MaxDelaySec * 1000L + ShutdownToolTimeoutMs)
+            {
+                lock (gate) Track(entry, remaining.Value);
+            }
+            else
+            {
+                DeleteSavedState();
+            }
+        }
+        catch (FileNotFoundException) { }
+        catch (DirectoryNotFoundException) { }
+        catch (Exception error) { Log.Error(error); }
+    }
 
     internal PendingPower? Pending
     {
@@ -25,11 +51,14 @@ internal sealed class PowerManager : IDisposable
 
     internal void Lock()
     {
-        // 先撤掉排队中的关机：锁屏后屏幕是黑的，用户来不及取消。
-        Cancel();
-        if (!NativeMethods.LockWorkStation())
+        lock (gate)
         {
-            throw new InvalidOperationException($"LockWorkStation failed, win32 error {Marshal.GetLastWin32Error()}");
+            // 锁屏前撤销倒计时，避免屏幕锁住后用户来不及取消。
+            Cancel();
+            if (!NativeMethods.LockWorkStation())
+            {
+                throw new InvalidOperationException($"LockWorkStation failed, win32 error {Marshal.GetLastWin32Error()}");
+            }
         }
     }
 
@@ -38,60 +67,99 @@ internal sealed class PowerManager : IDisposable
         var delay = delaySec ?? DefaultDelaySec;
         if (delay is < 0 or > MaxDelaySec) throw new BadInputException($"delaySec must be 0..{MaxDelaySec}");
 
-        // 同一时刻只允许一个待执行动作；新请求顶掉旧的，状态才不会互相覆盖。
-        Cancel();
-
-        var executeAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + delay * 1000L;
-        var entry = new PendingPower(action, executeAt);
-
-        if (action is "shutdown" or "restart")
-        {
-            // 交给系统的 shutdown.exe 计时，这样即使助手进程退出，倒计时也照常生效。
-            var flag = action == "shutdown" ? "/s" : "/r";
-            var comment = action == "shutdown" ? "掌上控制台：电脑将关机" : "掌上控制台：电脑将重启";
-            RunShutdownTool($"{flag} /t {delay} /c \"{comment}\"", requireSuccess: true);
-        }
-
         lock (gate)
         {
-            pending = entry;
-            // 只用来在到期时清空 pendingPower；睡眠的实际动作在 Fire 里做。
-            timer = new System.Threading.Timer(static state => ((PowerManager)state!).Fire(), this, (long)delay * 1000, Timeout.Infinite);
-        }
+            Cancel();
+            var delayMs = delay * 1000L;
+            var entry = new PendingPower(action, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + delayMs);
+            if (action is "shutdown" or "restart")
+            {
+                // Windows 的倒计时会跨过助手重启，请求发给 Windows 前先记下取消所需的状态。
+                var provisional = entry with { ExecuteAt = entry.ExecuteAt + ShutdownToolTimeoutMs };
+                SaveState(provisional);
+                Track(provisional, delayMs + ShutdownToolTimeoutMs);
 
-        return entry;
+                var flag = action == "shutdown" ? "/s" : "/r";
+                var comment = action == "shutdown" ? "掌上控制台：电脑将关机" : "掌上控制台：电脑将重启";
+                var exitCode = runShutdown($"{flag} /t {delay} /c \"{comment}\"");
+                if (exitCode != 0)
+                {
+                    ClearPending();
+                    throw new InvalidOperationException($"shutdown.exe could not schedule {action}: {exitCode}");
+                }
+
+                entry = entry with { ExecuteAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + delayMs };
+                try { SaveState(entry); }
+                catch (Exception error) { Log.Error(error); }
+            }
+
+            Track(entry, delayMs);
+            return entry;
+        }
     }
 
     internal bool Cancel()
     {
-        PendingPower? previous;
         lock (gate)
         {
-            previous = pending;
-            pending = null;
-            timer?.Dispose();
-            timer = null;
+            if (pending is null) return false;
+
+            if (pending.Action is "shutdown" or "restart")
+            {
+                var exitCode = runShutdown("/a");
+                if (exitCode is not (0 or NoShutdownInProgress))
+                {
+                    // Windows 未确认取消，保留记录及重试机会。
+                    throw new InvalidOperationException($"shutdown.exe could not cancel the countdown: {exitCode}");
+                }
+                ClearPending();
+                return exitCode == 0;
+            }
+
+            ClearPending();
+            return true;
         }
-
-        if (previous is null) return false;
-
-        // 睡眠没有系统级倒计时，撤掉计时器即可；关机/重启还要叫停 shutdown.exe。
-        if (previous.Action is "shutdown" or "restart") RunShutdownTool("/a", requireSuccess: false);
-        return true;
     }
 
-    private void Fire()
+    private void Track(PendingPower entry, long delayMs)
     {
-        PendingPower? due;
+        timer?.Dispose();
+        pending = entry;
+        timer = new System.Threading.Timer(_ => Fire(entry), null, delayMs, Timeout.Infinite);
+    }
+
+    private void ClearPending()
+    {
+        if (pending?.Action is "shutdown" or "restart") DeleteSavedState();
+        pending = null;
+        timer?.Dispose();
+        timer = null;
+    }
+
+    private void SaveState(PendingPower entry)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(statePath)!);
+        var temporary = statePath + ".tmp";
+        File.WriteAllText(temporary, JsonSerializer.Serialize(entry));
+        File.Move(temporary, statePath, overwrite: true);
+    }
+
+    private void DeleteSavedState()
+    {
+        try { File.Delete(statePath); }
+        catch (DirectoryNotFoundException) { }
+        catch (Exception error) { Log.Error(error); }
+    }
+
+    private void Fire(PendingPower entry)
+    {
         lock (gate)
         {
-            due = pending;
-            pending = null;
-            timer?.Dispose();
-            timer = null;
+            // 已排队的旧计时回调不能清掉之后安排的电源动作。
+            if (!ReferenceEquals(pending, entry)) return;
+            ClearPending();
+            if (entry.Action != "sleep") return;
         }
-
-        if (due is null || due.Action != "sleep") return;
 
         try
         {
@@ -106,26 +174,17 @@ internal sealed class PowerManager : IDisposable
         }
     }
 
-    private static void RunShutdownTool(string arguments, bool requireSuccess)
+    private static int RunShutdownTool(string arguments)
     {
-        using var process = Process.Start(new ProcessStartInfo("shutdown.exe", arguments)
+        using var process = Process.Start(new ProcessStartInfo(
+            Path.Combine(Environment.SystemDirectory, "shutdown.exe"), arguments)
         {
             UseShellExecute = false,
             CreateNoWindow = true,
-        }) ?? throw new InvalidOperationException($"failed to start shutdown.exe {arguments}");
+        }) ?? throw new InvalidOperationException("failed to start shutdown.exe");
 
-        if (!process.WaitForExit(5000)) throw new InvalidOperationException("shutdown.exe did not exit within 5s");
-
-        // 1190 = 已有待执行的关机，1116 = 没有可取消的任务；后者的失败在 cancel 场景下属于正常。
-        if (requireSuccess && process.ExitCode != 0)
-        {
-            throw new InvalidOperationException($"shutdown.exe {arguments} exited with {process.ExitCode}");
-        }
-
-        if (!requireSuccess && process.ExitCode is not (0 or 1116))
-        {
-            Log.Error(new InvalidOperationException($"shutdown.exe {arguments} exited with {process.ExitCode}"));
-        }
+        if (!process.WaitForExit(ShutdownToolTimeoutMs)) throw new InvalidOperationException("shutdown.exe did not exit within 5s");
+        return process.ExitCode;
     }
 
     public void Dispose()

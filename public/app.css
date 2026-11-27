@@ -228,6 +228,19 @@ h1,h2,h3{font-weight:600}
 }
 
 /* ================= 画面 ================= */
+.screen-panel{display:flex;flex-direction:column;flex:none;min-width:0;gap:6px}
+.screen-top{
+  display:flex;align-items:center;flex-wrap:wrap;justify-content:space-between;
+  flex:none;gap:4px 12px;padding:0 2px;min-height:26px;
+}
+.screen-status{
+  display:flex;align-items:center;flex-wrap:wrap;gap:2px 10px;min-width:0;
+  color:#C7CFDF;font:11.5px/1.5 var(--mono);
+}
+.screen-live{
+  display:inline-flex;align-items:center;gap:7px;color:#A8B3C7;
+  font-family:var(--sans);white-space:nowrap;
+}
 .screen{
   position:relative;flex:none;width:100%;aspect-ratio:16/9;
   border-radius:18px;overflow:hidden;
@@ -280,8 +293,6 @@ h1,h2,h3{font-weight:600}
   font-size:10.5px;color:#C7CFDF;letter-spacing:.03em;font-family:var(--mono);
   pointer-events:none;white-space:nowrap;
 }
-.ov-tl{left:12px;top:12px}
-.ov-tr{right:12px;top:12px;max-width:calc(100% - 130px);overflow:hidden;text-overflow:ellipsis}
 .ov-bl{left:12px;bottom:12px;max-width:56%;display:none}
 .ov-br{right:12px;bottom:12px;pointer-events:auto;gap:2px;padding:0 4px}
 .ov-sep{width:1px;height:11px;background:rgba(255,255,255,.16);flex:none}
@@ -333,6 +344,7 @@ h1,h2,h3{font-weight:600}
 .seg{display:flex;padding:3px;border-radius:11px;background:rgba(255,255,255,.045);border:1px solid var(--line);flex:none}
 .seg button{height:28px;padding:0 15px;display:grid;place-items:center;font-size:12px;color:var(--muted);border-radius:8px;background:none;transition:background .14s ease,color .14s ease}
 .seg button.on{background:#1C2433;color:var(--text);box-shadow:inset 0 1px 0 rgba(255,255,255,.09)}
+.seg button:disabled{opacity:.55;cursor:default}
 .seg.wide{width:100%}
 .seg.wide button{flex:1;height:34px;font-size:12.5px}
 
@@ -397,7 +409,8 @@ h1,h2,h3{font-weight:600}
   .view-console{padding-bottom:0}
   .hdr{padding-top:12px;padding-bottom:10px}
   .stage{flex-direction:row;align-items:stretch;gap:14px;padding-bottom:calc(14px + var(--safe-b))}
-  .screen{flex:1;min-width:0;height:100%;aspect-ratio:auto;border-radius:18px}
+  .screen-panel{flex:1;min-height:0}
+  .screen{flex:1;min-height:0;aspect-ratio:auto;border-radius:18px}
   .focused{display:none}
   .pad{display:none}
   .bar{display:none}
@@ -553,8 +566,6 @@ h1,h2,h3{font-weight:600}
   .ibtn{width:36px;height:36px;border-radius:10px}
   .screen{border-radius:15px}
   .ov{height:25px;padding:0 9px;font-size:10px}
-  .ov-tl{left:10px;top:10px}
-  .ov-tr{right:10px;top:10px}
   .ov-br{right:10px;bottom:10px}
   .pad{gap:9px}
   .pad-head{gap:8px}
@@ -590,7 +601,7 @@ h1,h2,h3{font-weight:600}
   .chip{padding:0 8px;min-width:32px;font-size:11px}
   .bi span{font-size:9px}
   .screen{border-radius:13px}
-  .ov-tr{display:none}
+  .screen-status{font-size:10.5px}
   .pending{font-size:11.5px;padding:8px 10px}
 }
 
@@ -629,8 +640,7 @@ h1,h2,h3{font-weight:600}
 }
 
 /* ================= 沉浸全屏 ================= */
-/* 页面自己把顶栏、操作栏、触控板全部收起，只留画面。
-   触摸坐标按 canvas 的 rect 归一化，画面铺满后依然准确。 */
+/* 沉浸模式只保留画面与独立的顶部状态栏，画布按余下空间缩放。 */
 body.is-immersive{overflow:hidden;background:#000}
 body.is-immersive .hdr,
 body.is-immersive .notice,
@@ -639,16 +649,19 @@ body.is-immersive .bar,
 body.is-immersive .rail,
 body.is-immersive .pad{display:none!important}
 body.is-immersive .view-console{height:100dvh;padding:0}
-body.is-immersive .stage{position:fixed;inset:0;z-index:60;display:block;padding:0;gap:0}
+body.is-immersive .stage{position:fixed;inset:0;z-index:60;padding:0;gap:0}
+body.is-immersive .screen-panel{width:100%;height:100%;gap:0}
+body.is-immersive .screen-top{
+  padding:calc(4px + var(--safe-t)) calc(10px + var(--safe-r)) 4px calc(10px + var(--safe-l));
+  background:#0F131B;
+}
 body.is-immersive .screen{
-  position:absolute;inset:0;width:100%;height:100%;
+  flex:1;min-height:0;
   aspect-ratio:auto;border:0;border-radius:0;box-shadow:none;background:#000;
 }
 body.is-immersive .screen-fit canvas{max-width:100%;max-height:100%}
 /* 原生悬停桥接管时，画面里只显示截图里的电脑光标，平板自己的箭头藏起来 */
 body.is-fused #screen-canvas{cursor:none}
-body.is-immersive .ov-tl{top:calc(12px + var(--safe-t))}
-body.is-immersive .ov-tr{top:calc(50px + var(--safe-t))}
 body.is-immersive .ov-bl{
   left:calc(12px + var(--safe-l));bottom:calc(12px + var(--safe-b));display:flex;
 }
@@ -657,17 +670,15 @@ body.is-immersive .pad-overlay{
   left:calc(14px + var(--safe-l));bottom:calc(52px + var(--safe-b));
   width:min(38%,340px);height:min(36%,200px);
 }
-/* 全屏时留在画面上的唯一控件：键盘 / 电源 / 退出，半透明不挡视野 */
 .fs-tools{
-  position:fixed;z-index:65;top:calc(10px + var(--safe-t));right:calc(10px + var(--safe-r));
-  display:flex;align-items:center;gap:8px;
+  display:flex;align-items:center;flex-wrap:wrap;justify-content:flex-end;gap:4px 8px;margin-inline-start:auto;
 }
 .fs-btn{
   display:flex;align-items:center;height:30px;padding:0 13px;border-radius:999px;
   font-size:11.5px;letter-spacing:.02em;color:#DCE5F5;
   background:rgba(8,12,20,.66);border:1px solid rgba(255,255,255,.2);
   backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);
-  opacity:.55;transition:opacity .16s ease;
+  opacity:.75;transition:opacity .16s ease;
 }
 .fs-btn:hover,.fs-btn:active{opacity:1}
 

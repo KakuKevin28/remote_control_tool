@@ -47,6 +47,8 @@ function createSessions(options) {
   const filePath = options && typeof options.filePath === 'string' ? options.filePath : '';
   const now = (options && options.now) || Date.now;
   const sessions = new Map();
+  const digestCredential = (hash) => crypto.createHash('sha256').update(hash || '').digest('hex');
+  let credentialTag = digestCredential(options?.passwordHash);
 
   // 落盘的只是 token 的 SHA-256，拿到会话文件也还原不出 Cookie 里的原值。
   function tokenKey(token) {
@@ -60,7 +62,7 @@ function createSessions(options) {
       const stored = Object.create(null);
       for (const [key, expiresAt] of sessions) stored[key] = expiresAt;
       const tmp = filePath + '.tmp';
-      fs.writeFileSync(tmp, JSON.stringify({ version: 1, sessions: stored }), 'utf8');
+      fs.writeFileSync(tmp, JSON.stringify({ version: 2, credentialTag, sessions: stored }), 'utf8');
       fs.renameSync(tmp, filePath);
     } catch (error) {
       console.warn('[auth] 会话文件写入失败: ' + error.message);
@@ -77,7 +79,12 @@ function createSessions(options) {
       if (error.code !== 'ENOENT') console.warn('[auth] 会话文件读取失败: ' + error.message);
       return;
     }
-    const stored = parsed && parsed.sessions;
+    // 旧格式没有口令版本，无法确定其中的会话在轮换前还是轮换后签发。
+    if (parsed?.version !== 2 || parsed.credentialTag !== credentialTag) {
+      save();
+      return;
+    }
+    const stored = parsed.sessions;
     if (!stored || typeof stored !== 'object') return;
     const current = now();
     for (const key of Object.keys(stored)) {
@@ -126,6 +133,13 @@ function createSessions(options) {
     destroy(token) {
       if (typeof token !== 'string' || !token) return;
       if (sessions.delete(tokenKey(token))) save();
+    },
+    updatePassword(hash) {
+      const nextTag = digestCredential(hash);
+      if (nextTag === credentialTag) return;
+      credentialTag = nextTag;
+      sessions.clear();
+      save();
     },
     size() {
       prune();
@@ -211,15 +225,15 @@ function parseCookies(header) {
   return out;
 }
 
-function sessionCookie(token, ttlSeconds, persistent) {
+function sessionCookie(token, ttlSeconds, persistent, secure) {
   var cookie = COOKIE_NAME + '=' + token + '; HttpOnly; SameSite=Lax; Path=/';
   // 不勾“记住”时不下发 Max-Age，浏览器关掉即失效；服务端仍保留 12 小时。
   if (persistent !== false) cookie += '; Max-Age=' + ttlSeconds;
-  return cookie;
+  return secure ? cookie + '; Secure' : cookie;
 }
 
-function clearCookie() {
-  return COOKIE_NAME + '=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0';
+function clearCookie(secure) {
+  return sessionCookie('', 0, true, secure);
 }
 
 module.exports = {

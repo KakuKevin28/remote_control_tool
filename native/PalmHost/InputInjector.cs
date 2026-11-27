@@ -7,12 +7,22 @@ namespace PalmHost;
 // 客户端参数不合法时抛这个，HTTP 层据此回 400 + "bad input: ..."，不要 500。
 internal sealed class BadInputException(string message) : Exception(message);
 
-// 实现 docs/CONTRACT.md §二 的 8 种输入消息；坐标一律 0..1 归一化。
-internal sealed class InputInjector
+// 实现 docs/CONTRACT.md §二 的输入消息，坐标一律 0..1 归一化。
+internal sealed class InputInjector : IDisposable
 {
     private const int WheelDelta = 120;
     private const int MaxTextUnits = 2000;
     private const int MaxBatch = 64;
+    private readonly TouchInjector touch = new();
+    private readonly InputLease lease;
+
+    internal InputInjector()
+    {
+        lease = new InputLease((key, up) => SendKey((ushort)key, up),
+            flags => SendMouse(flags), tickTouch: touch.Available ? touch.Tick : null);
+    }
+
+    internal bool TouchAvailable => touch.Available;
 
     // 这些键必须带 EXTENDEDKEY，否则方向键、小键盘除号会被识别成数字键盘上的键。
     private static readonly HashSet<ushort> ExtendedKeys =
@@ -23,30 +33,68 @@ internal sealed class InputInjector
         0x6F, 0x90, 0xA3, 0xA5,                         // 小键盘除号 / NumLock / 右 Ctrl / 右 Alt
     ];
 
-    internal void Apply(JsonElement body)
+    internal void Apply(JsonElement body, string controller)
     {
-        switch (body.ValueKind)
+        lock (lease.Gate)
         {
-            case JsonValueKind.Object:
-                ApplySingle(body);
-                return;
-            case JsonValueKind.Array:
-                // 前端 40Hz 合批，后端可能原样转发；顺手支持，避免多一次拆分。
-                if (body.GetArrayLength() is 0 or > MaxBatch) throw new BadInputException($"batch size must be 1..{MaxBatch}");
-                foreach (var message in body.EnumerateArray()) ApplySingle(message);
-                return;
-            default:
-                throw new BadInputException("body must be an object or an array of objects");
+            switch (body.ValueKind)
+            {
+                case JsonValueKind.Object:
+                    ApplySingle(body, controller);
+                    return;
+                case JsonValueKind.Array:
+                    if (body.GetArrayLength() is 0 or > MaxBatch) throw new BadInputException($"batch size must be 1..{MaxBatch}");
+                    foreach (var message in body.EnumerateArray()) ApplySingle(message, controller);
+                    return;
+                default:
+                    throw new BadInputException("body must be an object or an array of objects");
+            }
         }
     }
 
-    private static void ApplySingle(JsonElement message)
+    internal void ReleaseAll()
+    {
+        lock (lease.Gate)
+        {
+            lease.ReleaseAll();
+            touch.CancelAll();
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (lease.Gate)
+        {
+            lease.Dispose();
+            touch.CancelAll();
+        }
+    }
+
+    private void ApplySingle(JsonElement message, string controller)
     {
         if (message.ValueKind != JsonValueKind.Object) throw new BadInputException("each message must be a JSON object");
 
         var kind = RequiredString(message, "kind");
+        if (kind != "release")
+        {
+            lease.Renew(controller);
+            touch.Renew(controller);
+        }
         switch (kind)
         {
+            case "heartbeat":
+                return;
+            case "release":
+                lease.Release(controller);
+                touch.Release(controller);
+                return;
+            case "touch":
+                var phase = RequiredString(message, "phase");
+                if (phase is not ("down" or "move" or "up" or "cancel"))
+                    throw new BadInputException("touch phase must be down, move, up or cancel");
+                touch.Apply(controller, Integer(message, "id", 1, TouchInjector.MaxContacts), phase,
+                    Coordinate(message, "x"), Coordinate(message, "y"));
+                return;
             case "move":
                 MoveTo(AbsolutePoint(Coordinate(message, "x"), Coordinate(message, "y")));
                 return;
@@ -54,10 +102,10 @@ internal sealed class InputInjector
                 Click(message);
                 return;
             case "down":
-                PressButton(message, down: true);
+                HoldButton(message, controller, down: true);
                 return;
             case "up":
-                PressButton(message, down: false);
+                HoldButton(message, controller, down: false);
                 return;
             case "scroll":
                 Scroll(message);
@@ -67,10 +115,10 @@ internal sealed class InputInjector
                 return;
             // 外接键盘需要真实的按下/抬起，才能连发、Shift 组合和快捷键；key 是“点一下”。
             case "keydown":
-                SendKey(HoldVk(message), up: false);
+                lease.HoldKey(controller, HoldVk(message), down: true);
                 return;
             case "keyup":
-                SendKey(HoldVk(message), up: true);
+                lease.HoldKey(controller, HoldVk(message), down: false);
                 return;
             case "combo":
                 Combo(message);
@@ -112,10 +160,10 @@ internal sealed class InputInjector
         }
     }
 
-    private static void PressButton(JsonElement message, bool down)
+    private void HoldButton(JsonElement message, string controller, bool down)
     {
         var (downFlag, upFlag) = ButtonFlags(message);
-        SendMouse(down ? downFlag : upFlag);
+        lease.HoldButton(controller, downFlag, upFlag, down);
     }
 
     private static void Scroll(JsonElement message)

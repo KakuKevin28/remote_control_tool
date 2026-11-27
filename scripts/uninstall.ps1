@@ -8,6 +8,7 @@ $root = Split-Path -Parent $PSScriptRoot
 $statePath = Join-Path $PSScriptRoot '.install-state.json'
 $taskName = 'PalmConsole'
 $firewallName = 'Palm Console 8787'
+. (Join-Path $PSScriptRoot 'power-settings.ps1')
 
 function Write-Step([string]$text) {
   Write-Host ''
@@ -23,7 +24,7 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 
 $state = $null
 if (Test-Path $statePath) {
-  $state = Get-Content $statePath -Raw | ConvertFrom-Json
+  $state = Get-Content $statePath -Encoding UTF8 -Raw | ConvertFrom-Json
 }
 
 Write-Step '1/4 停止并删除计划任务'
@@ -57,20 +58,12 @@ if ($rules) {
 }
 
 Write-Step '3/4 还原电源策略'
-$subSleep = '238C9FA8-0AAD-41ED-83F4-97BE242C8F20'
-$standbyIdle = '29F6C1DB-86DA-48C5-9FDB-F2B67B1F44DA'
-$subButtons = '4F971E89-EEBD-4455-A8DE-9E59040E7347'
-$lidAction = '5CA83367-6E45-459F-A27B-476B1D01C936'
 if ($state -and $state.powerChanged) {
-  if ($null -ne $state.standbyAc) {
-    powercfg /setacvalueindex SCHEME_CURRENT $subSleep $standbyIdle ([int]$state.standbyAc) | Out-Null
-    Write-Host ('交流电待机超时已还原为 ' + $state.standbyAc)
+  if (-not $state.powerScheme) {
+    throw ('旧安装记录缺少可靠的原值，无法自动还原电源设置。记录保留在 ' + $statePath)
   }
-  if ($null -ne $state.lidAc) {
-    powercfg /setacvalueindex SCHEME_CURRENT $subButtons $lidAction ([int]$state.lidAc) 2>$null | Out-Null
-    Write-Host ('合盖动作已还原为 ' + $state.lidAc)
-  }
-  powercfg /setactive SCHEME_CURRENT | Out-Null
+  Set-PalmPowerSettings $state -Restore
+  Write-Host ('已还原电源方案 ' + $state.powerScheme + ' 的交流电设置')
 } else {
   Write-Host '没有记录电源策略改动，跳过'
 }

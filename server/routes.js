@@ -3,11 +3,14 @@
 // 所有 /api/* 路由。鉴权、限速、参数校验、向助手转发都在这里，静态文件交给 static.js。
 
 const os = require('node:os');
+const { createHash } = require('node:crypto');
 const auth = require('./auth');
 const { TIERS, LIMITS } = require('./capture-tiers');
 
 const BODY_LIMIT = 512 * 1024;
 const MAX_BATCH = 512;
+const HELPER_BATCH_LIMIT = 64;
+const HELPER_BODY_LIMIT = 64 * 1024;
 const BUTTONS = new Set(['left', 'right', 'middle']);
 const POWER_ACTIONS = new Set(['lock', 'shutdown', 'restart', 'sleep', 'cancel']);
 const REMEMBER_TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -51,8 +54,16 @@ function checkInput(message) {
   }
 
   switch (message.kind) {
+    case 'heartbeat':
+    case 'release':
+      return null;
     case 'move':
       if (!isCoord(message.x) || !isCoord(message.y)) return 'move requires normalized x,y in 0..1';
+      return null;
+    case 'touch':
+      if (!Number.isInteger(message.id) || message.id < 1 || message.id > 5) return 'touch id must be 1..5';
+      if (!['down', 'move', 'up', 'cancel'].includes(message.phase)) return 'invalid touch phase';
+      if (!isCoord(message.x) || !isCoord(message.y)) return 'touch requires normalized x,y in 0..1';
       return null;
     case 'click':
       if (message.x !== undefined || message.y !== undefined) {
@@ -66,7 +77,8 @@ function checkInput(message) {
       if (!isButton(message.button)) return 'button must be left|right|middle';
       return null;
     case 'scroll':
-      if (!Number.isFinite(message.dx) || !Number.isFinite(message.dy)) return 'scroll requires numeric dx,dy';
+      if (!Number.isInteger(message.dx) || !Number.isInteger(message.dy)) return 'scroll requires integer dx,dy';
+      if (message.dx === 0 && message.dy === 0) return 'scroll requires non-zero delta';
       if (Math.abs(message.dx) > 100 || Math.abs(message.dy) > 100) return 'scroll out of range';
       return null;
     case 'key':
@@ -139,7 +151,7 @@ function clientIp(request) {
   return address.replace(/^::ffff:/, '') || 'unknown';
 }
 
-function lanUrls(port) {
+function lanUrls(port, scheme) {
   const addresses = [];
   const interfaces = os.networkInterfaces();
   for (const name of Object.keys(interfaces)) {
@@ -154,7 +166,7 @@ function lanUrls(port) {
   addresses.sort((left, right) => Number(isPrivate(right.ip)) - Number(isPrivate(left.ip)));
   return addresses.map((item) => ({
     ip: item.ip,
-    url: 'http://' + item.ip + ':' + port
+    url: scheme + '://' + item.ip + ':' + port
   }));
 }
 
@@ -284,7 +296,7 @@ function createRouter(context) {
       response,
       200,
       { ok: true, name: os.hostname(), remember: remember },
-      { 'Set-Cookie': auth.sessionCookie(token, Math.floor(ttlMs / 1000), remember) }
+      { 'Set-Cookie': auth.sessionCookie(token, Math.floor(ttlMs / 1000), remember, request.socket?.encrypted === true) }
     );
   }
 
@@ -323,7 +335,7 @@ function createRouter(context) {
     }
   }
 
-  async function handleInput(request, response) {
+  async function handleInput(request, response, session) {
     if (request.method !== 'POST') {
       sendJson(response, 405, { ok: false, error: 'method not allowed' });
       return;
@@ -341,6 +353,17 @@ function createRouter(context) {
       return;
     }
 
+    if (!sessions.get(session)) {
+      sendJson(response, 401, { ok: false, error: 'unauthorized' });
+      return;
+    }
+
+    const clientId = request.headers['x-palm-client'];
+    if (clientId !== undefined && !/^[a-f0-9]{32}$/.test(clientId)) {
+      sendJson(response, 400, { ok: false, error: 'bad input: invalid client id' });
+      return;
+    }
+    const controller = createHash('sha256').update(session + ':' + (clientId || '')).digest('hex');
     const messages = Array.isArray(body) ? body : [body];
     if (messages.length === 0) {
       sendJson(response, 400, { ok: false, error: 'bad input: empty batch' });
@@ -364,9 +387,38 @@ function createRouter(context) {
       return;
     }
 
+    if (helper.touchInput !== true && messages.some((message) => message.kind === 'touch')) {
+      sendJson(response, 503, { ok: false, error: 'touch input unavailable' });
+      return;
+    }
+
+    // 保留原顺序，并在助手的消息数与字节上限内尽量一次转发。
+    const batches = [];
+    let batch = [];
+    let batchBytes = 2;
+    for (const message of messages) {
+      const bytes = Buffer.byteLength(JSON.stringify(message));
+      if (bytes + 2 > HELPER_BODY_LIMIT) {
+        sendJson(response, 413, { ok: false, error: 'input message too large' });
+        return;
+      }
+      if (batch.length === HELPER_BATCH_LIMIT || batchBytes + bytes + Number(batch.length > 0) > HELPER_BODY_LIMIT) {
+        batches.push(batch);
+        batch = [];
+        batchBytes = 2;
+      }
+      batchBytes += bytes + Number(batch.length > 0);
+      batch.push(message);
+    }
+    batches.push(batch);
+
     try {
-      for (const message of messages) {
-        const result = await helper.input(message);
+      for (const group of batches) {
+        if (response.destroyed || !sessions.get(session)) {
+          if (!response.destroyed) sendJson(response, 401, { ok: false, error: 'unauthorized' });
+          return;
+        }
+        const result = await helper.input(group.length === 1 ? group[0] : group, controller);
         if (result.status === 401) {
           sendJson(response, 502, { ok: false, error: 'helper unauthorized' });
           return;
@@ -423,7 +475,9 @@ function createRouter(context) {
         });
         return;
       }
-      sendJson(response, 200, { ok: true, pendingPower: result.json.pendingPower || null });
+      const payload = { ok: true, pendingPower: result.json.pendingPower || null };
+      if (body.action === 'cancel') payload.cancelled = result.json.cancelled === true;
+      sendJson(response, 200, payload);
     } catch (error) {
       sendJson(response, 502, { ok: false, error: 'helper request failed' });
     }
@@ -434,26 +488,32 @@ function createRouter(context) {
       sendJson(response, 405, { ok: false, error: 'method not allowed' });
       return;
     }
-    const lan = lanUrls(config.port);
+    const scheme = request.socket?.encrypted ? 'https' : 'http';
+    const lan = lanUrls(config.port, scheme);
     sendJson(response, 200, {
       ok: true,
       lan,
-      origin: lan.length > 0 ? lan[0].url : 'http://127.0.0.1:' + config.port,
+      origin: lan.length > 0 ? lan[0].url : scheme + '://127.0.0.1:' + config.port,
       port: config.port
     });
   }
 
-  async function handleEvents(request, response) {
+  async function handleEvents(request, response, session) {
     if (request.method !== 'GET') {
       sendJson(response, 405, { ok: false, error: 'method not allowed' });
       return;
     }
     const state = await buildState();
-    sse.attach(request, response, {
+    if (response.destroyed) return;
+    if (!sessions.get(session)) {
+      sendJson(response, 401, { ok: false, error: 'unauthorized' });
+      return;
+    }
+    sse.attach(response, {
       screen: { w: state.screen.w, h: state.screen.h, scale: state.screen.scale },
       fps: state.screen.fps,
       quality: state.screen.quality
-    });
+    }, session);
   }
 
   async function handle(request, response, url) {
@@ -470,10 +530,16 @@ function createRouter(context) {
       return true;
     }
     if (pathname === '/api/logout') {
+      if (request.method !== 'POST') {
+        sendJson(response, 405, { ok: false, error: 'method not allowed' });
+        return true;
+      }
       // 只清浏览器 Cookie 不够：同一 token 若被复制走仍然有效，必须同时销毁服务端会话。
       const cookies = auth.parseCookies(request.headers.cookie);
-      sessions.destroy(cookies[auth.COOKIE_NAME]);
-      sendJson(response, 200, { ok: true }, { 'Set-Cookie': auth.clearCookie() });
+      const token = cookies[auth.COOKIE_NAME];
+      sessions.destroy(token);
+      if (token) sse.closeSession(token);
+      sendJson(response, 200, { ok: true }, { 'Set-Cookie': auth.clearCookie(request.socket?.encrypted === true) });
       return true;
     }
 
@@ -491,7 +557,7 @@ function createRouter(context) {
         await handleScreen(request, response, url);
         return true;
       case '/api/input':
-        await handleInput(request, response);
+        await handleInput(request, response, session);
         return true;
       case '/api/power':
         await handlePower(request, response);
@@ -500,7 +566,7 @@ function createRouter(context) {
         handleEndpoints(request, response);
         return true;
       case '/api/events':
-        await handleEvents(request, response);
+        await handleEvents(request, response, session);
         return true;
       default:
         sendJson(response, 404, { ok: false, error: 'not found' });

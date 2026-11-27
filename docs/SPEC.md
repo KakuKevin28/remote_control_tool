@@ -188,7 +188,7 @@
 
 1. 生成 `config.json`（若不存在），随机端口令牌，提示设置口令。
 2. `dotnet publish` 助手到 `native/dist`。
-3. 建计划任务 `PalmConsole`：**登录时触发、最高权限、仅在用户登录时运行**，启动 `node server/server.js`（工作目录设为项目根）。
+3. 建立 `PalmConsole` 计划任务，在用户登录时以最高权限启动 PalmHost 图形启动器，由它静默运行 `node server/server.js`，工作目录为项目根。失败后每分钟重试，最多连续五次。每五分钟还会补启动一次，正在运行时忽略重复触发。
 4. 防火墙入站规则：TCP 8787，仅专用网络。
 5. 电源策略：交流电永不睡眠、合盖不休眠（`powercfg /change` 与 `LIDACTION=0`）。
 6. 立即启动一次，打印访问地址（含本机局域网 IP）。
