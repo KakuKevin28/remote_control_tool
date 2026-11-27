@@ -438,6 +438,42 @@ function createRouter(context) {
     }
   }
 
+  // 电源动作审计：曾经出现过「每隔 2~4 分钟被安排一次关机、随后又被取消」的诡异循环，
+  // 服务端原来不打任何请求日志，导致无法区分是平板、本机浏览器还是残留脚本在调；
+  // 这里把每次 /api/power 的来源 UA、Referer、动作与结果落盘，留证据也留刹车。
+  const POWER_AUDIT_PATH = path.join(require('./config').ROOT, 'logs', 'power-audit.log');
+  // 出现过「每 2~4 分钟排一次关机、几秒后又取消」的循环。无论源头是误触、页面脚本还是残留客户端，
+  // 都不该让「取消之后立刻又被重新排上」这种情况真的发生：取消后 15 秒内拒绝新的关机/重启，
+  // 同一动作 10 秒内重复提交直接当同一次处理。
+  const POWER_CANCEL_COOLDOWN_MS = 15 * 1000;
+  const POWER_DUPLICATE_MS = 10 * 1000;
+  const powerMemory = { lastCancelAt: 0, lastSchedule: null };
+  const POWER_AUDIT_MAX = 512 * 1024;
+  const powerHits = [];
+
+  function auditPower(request, entry) {
+    const line = JSON.stringify(Object.assign({ at: new Date().toISOString() }, entry)) + '\n';
+    try {
+      fs.mkdirSync(path.dirname(POWER_AUDIT_PATH), { recursive: true });
+      const stat = fs.existsSync(POWER_AUDIT_PATH) ? fs.statSync(POWER_AUDIT_PATH) : null;
+      if (stat && stat.size > POWER_AUDIT_MAX) fs.renameSync(POWER_AUDIT_PATH, POWER_AUDIT_PATH + '.1');
+      fs.appendFileSync(POWER_AUDIT_PATH, line);
+    } catch (error) {
+      // 审计失败不能影响控制功能本身
+    }
+    if (entry.action === 'shutdown' || entry.action === 'restart') {
+      console.warn('[power] ' + line.trim());
+    }
+  }
+
+  // 同一个电源动作在 5 秒内被重复提交（典型是客户端重试或页面脚本循环）时不再真的再排一次，
+  // 直接回当前挂起态；60 秒内超过 8 次电源请求一律 429。误触也能靠取消挽回，但没必要真的反复排。
+  function powerThrottle(action, now) {
+    while (powerHits.length > 0 && now - powerHits[0] > 60000) powerHits.shift();
+    powerHits.push(now);
+    return powerHits.length > 8;
+  }
+
   async function handlePower(request, response) {
     if (request.method !== 'POST') {
       sendJson(response, 405, { ok: false, error: 'method not allowed' });
@@ -468,14 +504,51 @@ function createRouter(context) {
       return;
     }
 
+    const ua = String(request.headers['user-agent'] || '');
+    const referer = String(request.headers.referer || '');
+    const now = Date.now();
+    const destructive = body.action === 'shutdown' || body.action === 'restart';
+    if (destructive) {
+      if (now - powerMemory.lastCancelAt < POWER_CANCEL_COOLDOWN_MS) {
+        auditPower(request, { action: body.action, delaySec, ua, referer, result: 'blocked-after-cancel' });
+        sendJson(response, 409, { ok: false, error: '刚刚取消过关机，冷却中：请 15 秒后再操作' });
+        return;
+      }
+      const last = powerMemory.lastSchedule;
+      if (last && last.action === body.action && now - last.at < POWER_DUPLICATE_MS) {
+        auditPower(request, { action: body.action, delaySec, ua, referer, result: 'deduped' });
+        sendJson(response, 200, { ok: true, pendingPower: last.pendingPower || null, deduped: true });
+        return;
+      }
+    }
+    if (powerThrottle(body.action, now)) {
+      auditPower(request, { action: body.action, delaySec, ua, referer, result: 'throttled' });
+      sendJson(response, 429, { ok: false, error: 'too many power requests, wait a minute' });
+      return;
+    }
+
     try {
       const result = await helper.power({ action: body.action, delaySec: Math.round(delaySec) });
+      auditPower(request, {
+        action: body.action,
+        delaySec: Math.round(delaySec),
+        ua,
+        referer,
+        result: result.status === 200 && result.json && result.json.ok === true ? 'ok' : 'helper-rejected',
+        pending: result.json && result.json.pendingPower ? result.json.pendingPower : null
+      });
       if (result.status !== 200 || !result.json || result.json.ok !== true) {
         sendJson(response, 502, {
           ok: false,
           error: result.json && result.json.error ? result.json.error : 'helper rejected power action'
         });
         return;
+      }
+      if (body.action === 'cancel') {
+        powerMemory.lastCancelAt = Date.now();
+        powerMemory.lastSchedule = null;
+      } else if (destructive) {
+        powerMemory.lastSchedule = { action: body.action, at: Date.now(), pendingPower: result.json.pendingPower || null };
       }
       const payload = { ok: true, pendingPower: result.json.pendingPower || null };
       if (body.action === 'cancel') payload.cancelled = result.json.cancelled === true;
