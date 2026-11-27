@@ -1,4 +1,4 @@
-# Build the Android WebView shell (PalmConsole.apk) with portable JDK + Android build-tools.
+﻿# Build the Android WebView shell (PalmConsole.apk) with portable JDK + Android build-tools.
 # No Gradle: aapt2 link -> javac -> d8 -> zip classes.dex -> zipalign -> apksigner.
 # Everything is staged into an ASCII temp dir first: aapt2 (native) cannot open paths
 # containing non-ASCII characters, and this project lives under one (Desktop\\远程控制).
@@ -96,8 +96,14 @@ $aligned = Join-Path $Stage 'aligned.apk'
 if ($LASTEXITCODE -ne 0) { throw 'zipalign failed' }
 
 Write-Output '[6/6] sign'
-$ks = Join-Path $Build 'palm.keystore'
+# The signing key must stay stable: an APK signed by a new key cannot install over an
+# existing one. It used to live only under %TEMP% and was regenerated (silently changing
+# the signature) whenever TEMP was cleaned, so prefer the copy kept in the repo.
+$repoKs = Join-Path $Module 'palm.keystore'
+$tempKs = Join-Path $Build 'palm.keystore'
+$ks = if (Test-Path $repoKs) { $repoKs } elseif (Test-Path $tempKs) { $tempKs } else { $repoKs }
 if (-not (Test-Path $ks)) {
+  New-Item -ItemType Directory -Path (Split-Path -Parent $ks) -Force | Out-Null
   & $Keytool -genkeypair -keystore $ks -alias palm -storepass palmconsole -keypass palmconsole -keyalg RSA -keysize 2048 -validity 10000 -dname 'CN=Palm Console, O=Palm, C=CN' | Out-Null
   if ($LASTEXITCODE -ne 0) { throw 'keytool failed' }
 }

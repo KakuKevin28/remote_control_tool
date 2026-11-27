@@ -2,7 +2,9 @@
 
 // 所有 /api/* 路由。鉴权、限速、参数校验、向助手转发都在这里，静态文件交给 static.js。
 
+const fs = require('node:fs');
 const os = require('node:os');
+const path = require('node:path');
 const { createHash } = require('node:crypto');
 const auth = require('./auth');
 const { TIERS, LIMITS } = require('./capture-tiers');
@@ -498,7 +500,80 @@ function createRouter(context) {
     });
   }
 
-  async function handleEvents(request, response, session) {
+  const APK_PATH = path.join(require('./config').ROOT, 'native', 'dist', 'PalmConsole.apk');
+let apkMeta = { stamp: 0, size: 0, sha256: '', builtAt: null, exists: false };
+
+// 元数据按 mtime 缓存：APK 每次请求都重算 sha256 会把同步 IO 压在主线程上，
+// 而安装包只在重编时变化，用 mtime+size 判定足够。
+function apkInfo() {
+  let stat;
+  try {
+    stat = fs.statSync(APK_PATH);
+  } catch (error) {
+    apkMeta = { stamp: 0, size: 0, sha256: '', builtAt: null, exists: false };
+    return apkMeta;
+  }
+  if (apkMeta.exists && apkMeta.stamp === stat.mtimeMs && apkMeta.size === stat.size) return apkMeta;
+  apkMeta = {
+    stamp: stat.mtimeMs,
+    size: stat.size,
+    sha256: createHash('sha256').update(fs.readFileSync(APK_PATH)).digest('hex'),
+    builtAt: new Date(stat.mtimeMs).toISOString(),
+    exists: true
+  };
+  return apkMeta;
+}
+
+// 安装包下载故意免鉴权：口令忘了、会话过期时，用户仍然要能拿到新 App 自救。
+// 只暴露这一个公开可分发的二进制，不含配置、口令或画面数据。
+function handleUpdateInfo(request, response) {
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    sendJson(response, 405, { ok: false, error: 'method not allowed' });
+    return;
+  }
+  const info = apkInfo();
+  if (!info.exists) {
+    sendJson(response, 404, { ok: false, error: 'apk not built' });
+    return;
+  }
+  sendJson(response, 200, {
+    ok: true,
+    name: 'PalmConsole.apk',
+    size: info.size,
+    sha256: info.sha256,
+    builtAt: info.builtAt,
+    url: '/update.apk'
+  });
+}
+
+function handleUpdateApk(request, response) {
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    sendJson(response, 405, { ok: false, error: 'method not allowed' });
+    return;
+  }
+  const info = apkInfo();
+  if (!info.exists) {
+    sendJson(response, 404, { ok: false, error: 'apk not built' });
+    return;
+  }
+  response.writeHead(200, {
+    'Content-Type': 'application/vnd.android.package-archive',
+    'Content-Length': String(info.size),
+    'Content-Disposition': 'attachment; filename="PalmConsole.apk"',
+    'Content-Encoding': 'identity',
+    'Cache-Control': 'no-store',
+    'X-Palm-Apk-Sha256': info.sha256
+  });
+  if (request.method === 'HEAD') {
+    response.end();
+    return;
+  }
+  const stream = fs.createReadStream(APK_PATH);
+  stream.on('error', () => response.destroy());
+  stream.pipe(response);
+}
+
+async function handleEvents(request, response, session) {
     if (request.method !== 'GET') {
       sendJson(response, 405, { ok: false, error: 'method not allowed' });
       return;
@@ -521,6 +596,14 @@ function createRouter(context) {
 
     if (pathname === '/healthz') {
       sendJson(response, 200, { ok: true });
+      return true;
+    }
+    if (pathname === '/update.apk') {
+      handleUpdateApk(request, response);
+      return true;
+    }
+    if (pathname === '/update.json') {
+      handleUpdateInfo(request, response);
       return true;
     }
     if (pathname.indexOf('/api/') !== 0) return false;

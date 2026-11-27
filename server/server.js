@@ -15,6 +15,7 @@ const { Helper } = require('./helper');
 const { createSse } = require('./sse');
 const { createRouter } = require('./routes');
 const { createStatic } = require('./static');
+const { createDiscovery } = require('./discovery');
 
 const { config, configPath, root, dataDir } = load();
 const scheme = config.tls === null ? 'http' : 'https';
@@ -74,6 +75,8 @@ const limiter = auth.createLoginLimiter({ max: 5, lockMs: 5 * 60 * 1000 });
 const sse = createSse((session) => sessions.get(session) !== null);
 const router = createRouter({ config, sessions, limiter, helper, sse });
 const serveStatic = createStatic(path.join(root, 'public'));
+// 平板不知道电脑 IP 时靠 UDP 广播现问；换了网段也能自己找到。
+const discovery = createDiscovery({ httpPort: config.port, scheme });
 
 function lanHint() {
   const interfaces = require('node:os').networkInterfaces();
@@ -121,6 +124,7 @@ server.on('error', (error) => {
 
 server.listen(config.port, config.bindHost, () => {
   helper.start();
+  discovery.start();
   sse.start(router.buildState, 2000);
   const urls = lanHint();
   console.log('[palm] 后端已启动，配置: ' + configPath);
@@ -134,6 +138,7 @@ async function shutdown(signal) {
   if (closing) return;
   closing = true;
   console.log('[palm] 收到 ' + signal + '，正在退出');
+  discovery.stop();
   sse.stop();
   server.close();
   await helper.stop();

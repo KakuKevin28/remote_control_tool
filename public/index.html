@@ -88,6 +88,8 @@
         </button>
 
         <p class="hint" id="login-hint">口令用 scrypt 哈希存在本机 <code>config.json</code>；首次使用先运行 <code>scripts\install.ps1</code> 生成。</p>
+
+        <p class="hint" id="login-apk-hint">平板 App 连不上或提示旧地址？<a href="/update.apk" download="PalmConsole.apk">下载新版 App 安装包</a>，装上后会自动发现这台电脑。</p>
       </form>
     </div>
 
@@ -366,6 +368,13 @@
         <button type="button" data-mode="touch" aria-pressed="false" disabled>平板触控</button>
       </div>
       <p class="group-hint" id="mode-hint">选择平板触控后，可直接在电脑画面上滑动，在支持触控的应用里双指缩放。</p>
+    </div>
+
+    <div class="group">
+      <div class="group-title">平板 App</div>
+      <div class="kv"><span>安装包</span><b id="more-apk-info">读取中…</b></div>
+      <a class="btn ghost" id="more-apk" href="/update.apk" download="PalmConsole.apk">下载并安装新版 App</a>
+      <p class="group-hint">下载完在通知栏点开、覆盖安装即可，已保存的地址和登录状态都会保留；新版会自动发现这台电脑，换网段也不用手改 IP。</p>
     </div>
 
     <div class="group">

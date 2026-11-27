@@ -1822,6 +1822,25 @@
     $('more-viewers').textContent = state.viewers === 1 ? '1 个设备' : state.viewers + ' 个设备';
     $('more-focus').textContent = sys.foregroundTitle || '—';
     $('more-uptime').textContent = fmtDuration((Date.now() - state.connectedAt) / 1000);
+    loadApkInfo();
+  }
+
+  // 安装包信息只在打开面板时取一次，避免每次开面板都打一次请求。
+  var apkInfoLoaded = false;
+  function loadApkInfo() {
+    if (apkInfoLoaded) return;
+    apkInfoLoaded = true;
+    requestJSON('/update.json', { timeout: 6000 }).then(function (r) {
+      var el = $('more-apk-info');
+      if (!r.ok || !r.data || !r.data.ok) { el.textContent = '服务端没有安装包'; return; }
+      var kb = Math.round(r.data.size / 1024);
+      var when = r.data.builtAt ? new Date(r.data.builtAt).toLocaleString() : '';
+      el.textContent = kb + ' KB · ' + when;
+    }).catch(function () {
+      // 拉不到就别锁死，下次打开面板再试。
+      apkInfoLoaded = false;
+      $('more-apk-info').textContent = '读取失败';
+    });
   }
 
   // ---------------- 局域网提示 ----------------

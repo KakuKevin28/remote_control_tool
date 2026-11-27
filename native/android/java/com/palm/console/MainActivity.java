@@ -3,6 +3,7 @@ package com.palm.console;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.Color;
@@ -11,6 +12,7 @@ import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -25,6 +27,7 @@ import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import android.webkit.DownloadListener;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
@@ -50,7 +53,9 @@ public class MainActivity extends Activity {
     private static final String KEY_URL = "url";
     private static final String KEY_REMOTE_URL = "remote_url";
     private static final String KEY_HOME_WIFI = "home_wifi";
-    private static final String DEFAULT_URL = "http://192.168.1.100:8787/?app=1";
+    // 不再写死 IP：电脑的局域网地址由 DHCP 分配，换网段就会变（就发生过 192.168.1.100 -> 192.168.3.16）。
+    // 空串表示“还没地址”，连接前先自动发现，发现不到再让用户手填。
+    private static final String DEFAULT_URL = "";
     private static final int HOME_WIFI_PERMISSION = 1;
 
     private WebView web;
@@ -69,6 +74,8 @@ public class MainActivity extends Activity {
     private boolean pageFailed;
     private String requestedUrl;
     private int routeVersion;
+    // 记住哪个地址已经试过自动发现，避免同一个失败地址来回重试
+    private String discoveryTriedFor;
     private final Runnable checkRoute = () -> chooseConnection(false);
     private final ConnectivityManager.NetworkCallback wifiChanges = new ConnectivityManager.NetworkCallback() {
         @Override public void onAvailable(Network network) { scheduleConnection(); }
@@ -126,6 +133,8 @@ public class MainActivity extends Activity {
 
             @Override
             public void onPageFinished(WebView view, String url) {
+                // 加载成功说明地址有效，下次再失败时允许重新发现
+                discoveryTriedFor = null;
                 hideSystemBars();
                 notifyPhysicalKeyboard();
             }
@@ -140,6 +149,14 @@ public class MainActivity extends Activity {
             }
         });
         web.setWebChromeClient(new WebChromeClient());
+        // 页面里的安装包链接是附件下载，WebView 内核自己下不了；转给系统浏览器，
+        // 下载完成后由系统安装器接管（不用存储权限，也不必让 App 持有安装包）。
+        web.setDownloadListener(new DownloadListener() {
+            @Override public void onDownloadStart(String url, String userAgent, String disposition,
+                                                  String mimeType, long contentLength) {
+                openInBrowser(url);
+            }
+        });
         web.addJavascriptInterface(new PalmBridge(), "PalmNative");
         setContentView(web);
         inputManager = getSystemService(InputManager.class);
@@ -154,6 +171,21 @@ public class MainActivity extends Activity {
                     .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                     .build(), wifiChanges);
             connectivity.registerDefaultNetworkCallback(defaultNetworkChanges);
+        }
+    }
+
+    /** 下载交给系统浏览器：WebView 只负责渲染页面，装 App 得走系统的下载和安装流程。 */
+    private void openInBrowser(String url) {
+        if (url == null || url.isEmpty() || isFinishing()) {
+            return;
+        }
+        try {
+            Intent view = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            view.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(view);
+        } catch (Throwable error) {
+            Log.w("PalmDev", "no activity for download: " + url, error);
+            Toast.makeText(this, "没有可用的浏览器，请用平板浏览器打开 " + url, Toast.LENGTH_LONG).show();
         }
     }
 
@@ -208,13 +240,18 @@ public class MainActivity extends Activity {
         SharedPreferences settings = prefs();
         String lan = settings.getString(KEY_URL, DEFAULT_URL);
         String remote = settings.getString(KEY_REMOTE_URL, "");
-        if (remote.isEmpty()) {
-            loadConnection(lan, force);
-            return;
-        }
-        if (!ConnectionRoutes.isHomeWifi(ConnectionRoutes.currentWifi(this),
+        if (!remote.isEmpty() && !ConnectionRoutes.isHomeWifi(ConnectionRoutes.currentWifi(this),
                 settings.getString(KEY_HOME_WIFI, ""))) {
             loadConnection(remote, force);
+            return;
+        }
+        if (lan.isEmpty()) {
+            // 还没地址：先问一句局域网里谁在跑掌上控制台
+            autoDiscover(version, remote);
+            return;
+        }
+        if (remote.isEmpty()) {
+            loadConnection(lan, force);
             return;
         }
         lanProbe.execute(() -> {
@@ -227,11 +264,43 @@ public class MainActivity extends Activity {
         });
     }
 
+    /**
+     * 在局域网里问一句“电脑在哪”：找到就存下地址并直连，找不到再退回异地地址或让用户手填。
+     * 这样电脑换了 IP 也不用改平板上的设置。
+     */
+    private void autoDiscover(int version, String fallback) {
+        lanProbe.execute(() -> {
+            String found = Discovery.discover(this);
+            routeHandler.post(() -> {
+                if (version != routeVersion || !resumed || web == null) {
+                    return;
+                }
+                if (found != null) {
+                    prefs().edit().putString(KEY_URL, found).apply();
+                    discoveryTriedFor = found;
+                    loadConnection(found, true);
+                    return;
+                }
+                if (!fallback.isEmpty()) {
+                    loadConnection(fallback, true);
+                    return;
+                }
+                showConnectionDialog(true);
+            });
+        });
+    }
+
     private void loadConnection(String url, boolean force) {
         if (web == null) {
             return;
         }
         if (!force && url.equals(requestedUrl)) {
+            if (pageFailed && !url.equals(discoveryTriedFor)) {
+                // 连不上多半是电脑换了 IP：先自动发现一次，找到新地址直接重连，否则才弹框
+                discoveryTriedFor = url;
+                autoDiscover(routeVersion, "");
+                return;
+            }
             if (pageFailed) {
                 showConnectionDialog(true);
             }
@@ -269,7 +338,7 @@ public class MainActivity extends Activity {
         int inset = Math.round(24 * getResources().getDisplayMetrics().density);
         form.setPadding(inset, 0, inset, 0);
         EditText lan = addAddress(form, "局域网地址", settings.getString(KEY_URL, DEFAULT_URL),
-                "192.168.1.100:8787");
+                "点“自动发现”，或手填 192.168.x.x:8787");
         EditText remote = addAddress(form, "异地地址", settings.getString(KEY_REMOTE_URL, ""),
                 "https://电脑名.网络名.ts.net");
         CheckBox home = new CheckBox(this);
@@ -281,6 +350,7 @@ public class MainActivity extends Activity {
                 .setView(form)
                 .setPositiveButton("连接", null)
                 .setNegativeButton("取消", null)
+                .setNeutralButton("自动发现", null)
                 .create();
         connectionDialog = dialog;
         connectionErrorDialog = failed;
@@ -292,6 +362,27 @@ public class MainActivity extends Activity {
             hideSystemBars();
         });
         dialog.show();
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(ignored -> {
+            // 手动触发一次发现：换了 Wi-Fi 或电脑换了 IP 时不用自己查地址
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setEnabled(false);
+            lanProbe.execute(() -> {
+                String found = Discovery.discover(this);
+                routeHandler.post(() -> {
+                    if (connectionDialog != dialog) {
+                        return;
+                    }
+                    dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setEnabled(true);
+                    if (found != null) {
+                        lan.setText(found.replaceFirst("[?&]app=1$", ""));
+                        Toast.makeText(this, "已找到电脑:" + found, Toast.LENGTH_SHORT).show();
+                    } else {
+                        Toast.makeText(this,
+                                "没发现电脑。确认平板和电脑连的是同一个 Wi-Fi，且电脑上的掌上控制台正在运行。",
+                                Toast.LENGTH_LONG).show();
+                    }
+                });
+            });
+        });
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(ignored -> {
             String lanUrl = readAddress(lan, false);
             String remoteUrl = readAddress(remote, true);

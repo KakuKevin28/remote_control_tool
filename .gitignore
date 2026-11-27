@@ -41,3 +41,4 @@ Thumbs.db
 /verify/tablet-login-lan.mjs
 /verify/tablet-regress.mjs
 /verify/tablet-relogin.mjs
+native/android/*.keystore

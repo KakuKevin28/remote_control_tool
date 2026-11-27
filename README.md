@@ -20,6 +20,39 @@ README 里「实测」一节是真实跑出来的数据；没验证过的项目�
 原生助手只监听回环地址，用启动时随机生成的令牌鉴权（端口不会暴露出去）。
 会话令牌只以 SHA-256 哈希落盘到 `data/sessions.json`，后端重启后已登录设备仍可直接进入；默认 30 天，勾选「记住这台电脑」才下发长期 Cookie，不勾选只保持当前浏览器会话。
 
+## 平板连不上时，先跑这一条命令
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\doctor.ps1
+```
+
+它只读、不改系统设置：查后端进程与端口、两条防火墙规则、网卡与网络类型，最后**直接打印平板该填的地址**
+（局域网、Tailscale 地址、MagicDNS 域名），并顺带报告平板在 Tailscale 上是否在线。
+现成的二维码图在 `docs/connect-qr.png`（左：同一 Wi-Fi；右：Tailscale）。
+
+三条路，从快到稳：
+
+1. **平板浏览器直接打开（不装任何东西，先用这条）**
+   平板连同一个 Wi-Fi，浏览器输入 doctor 第 4 节打印的局域网地址（当前是 `http://192.168.3.16:8787/`），
+   用电脑上同一个口令登录。页面本身不依赖壳 App，也不需要 App 里存着的地址，
+   所以「电脑换了网段就连不上」在这条路上不会发生。
+   要注意：局域网是 HTTP，Chrome 对它不算安全上下文，加到主屏只是普通快捷方式（仍带地址栏），
+   想要全屏无地址栏还是装下面第 3 条的新版壳 App。
+
+2. **Tailscale 地址（写过一次就不再失效，异地也能用）**
+   平板装 Tailscale 并登录同一账号，浏览器开 `http://<电脑 100.x>:8787/`（当前 `http://100.72.78.25:8787/`），
+   或用 MagicDNS 名 `http://laptop-6a5or7vj.tail926619.ts.net:8787/`。
+   路由器把电脑从 192.168.1.x 换到 192.168.3.x 时，这两个地址都不变。
+
+3. **把平板上的壳 App 换成新版**
+   平板浏览器打开 `http://<电脑IP>:8787/`，登录卡片上有「下载新版 App 安装包」，也可以直接开 `http://<电脑IP>:8787/update.apk`。
+   新版 App 会自动发现局域网里的电脑（UDP 8788 广播应答），不再把 `192.168.1.100` 写死。
+   `GET /update.json` 给出安装包大小、SHA-256 和编译时间，`HEAD /update.apk` 带 `X-Palm-Apk-Sha256`，可以先核对再装。
+   旧版 App 里点下载链接没反应是正常的：旧版 WebView 没有下载监听，这一次必须用平板浏览器下载安装。
+
+换了地址就要重新登录一次：Cookie 和 localStorage 按站点（origin）隔离，局域网地址、Tailscale 地址、旧 IP
+在浏览器看来是三个不同的站点。口令忘了跑 `scripts\reset-password.ps1`。
+
 ## 结构
 
 ```
@@ -55,6 +88,21 @@ http://127.0.0.1:8787
 http://<电脑局域网 IP>:8787      # 启动日志会打印实际地址
 ```
 
+## 平板怎么找到电脑（自动发现）
+
+电脑的局域网地址由路由器 DHCP 分配，换网段或续租就会变（本项目就遇到过
+`192.168.1.100` → `192.168.3.16`）。所以平板 App 不再依赖手填的固定地址：
+
+- Node 后端在 UDP **8788** 上监听探测广播（`server/discovery.js`）；平板 App 连接前先广播
+  `PALM-DISCOVER/1`，后端回一个 JSON（含 HTTP 端口、协议、本机所有局域网地址），
+  App 挑一个和自己在同一 `/24` 的地址直连，连上后把地址存下来复用。
+- 平板设置里点「自动发现」也能手动触发一次，结果直接填进地址框。
+- 地址彻底没见过（没装过、恢复出厂）时首次启动直接自动发现，不再回落到写死的 `192.168.1.100`。
+- 需要两条防火墙入站规则：TCP 8787（控制通道）和 UDP 8788（自动发现），都由
+  `scripts/install.ps1` 添加，且 `-Profile Any`（家 Wi-Fi 常被 Windows 判成"公用网络"，
+  只放行专用网络会直接连不上）。手动核验：`powershell -File scripts\doctor.ps1`。
+- 自动发现靠广播，AP 隔离（路由器的"访客网络/客户端隔离"）会拦掉它，这种 Wi-Fi 下只能手填地址。
+
 首次运行没有 `config.json` 时会用默认值启动（口令为空，登录会提示先设口令）。
 
 ## 装成开机自启（需要管理员）
@@ -65,7 +113,7 @@ powershell -ExecutionPolicy Bypass -File scripts\uninstall.ps1   # 全量还原
 ```
 
 `install.ps1` 做六件事：写配置 → 编译助手 → 注册计划任务（**仅用户登录时运行 + 最高权限**，
-否则进程落到 session 0 会截出黑屏）→ 加 8787 私有网络防火墙规则 → 关掉睡眠/休眠/合盖
+否则进程落到 session 0 会截出黑屏）→ 加 8787 TCP + 8788 UDP 入站规则（所有网络类型）→ 关掉睡眠/休眠/合盖
 （原电源方案 GUID 和交流电设定记在 `scripts/.install-state.json`，卸载时还原到原方案）→ 启动并打印访问地址。
 计划任务用 PalmHost 的图形启动器在 Windows 登录时静默启动后端。双击任务栏通知区域的 PalmConsole 图标可打开本机窗口，查看或复制平板地址、打开网页登录和设置访问口令。关闭或最小化窗口后，远控继续运行。右键托盘图标选择「退出掌上控制台」会停止服务并断开平板。双击桌面快捷方式可重新启动。退出只影响当前 Windows 登录，下次登录会照常自启。失败后每分钟重试，最多连续重试五次，同时每五分钟补启动，运行中的实例会被保留。电脑未登录、锁屏或睡眠时无法控制桌面。
 旧版安装记录如果缺少原方案和休眠超时，卸载会保留记录并提示手动核对电源设置。
@@ -175,7 +223,7 @@ EMUI 只是不把悬停交给 WebView 的网页层，`Activity.dispatchGenericMo
 
 - 普通浏览器没有这层原生过滤，页面用同样特征识别合成触摸；系统若同时派发 DOM `wheel`，页面按 250ms 时间窗去重。
 - 新版壳 App 还会把 `SOURCE_MOUSE` / `SOURCE_MOUSE_RELATIVE` 的 `ACTION_SCROLL` 归一化后走同一个 `palmNativeScroll`，作为 WebView 不派发 DOM wheel 的兜底。
-- 回归：`CDP_PORT=9334 CDP_FILTER=192.168.1.100:8787 node verify/tablet-wheel-touch.mjs`；
+- 回归：`CDP_PORT=9334 CDP_FILTER=<电脑局域网IP>:8787 node verify/tablet-wheel-touch.mjs`；
   端到端可用 Android `uinput` 虚拟鼠标注入 `REL_WHEEL` 验证（一格把记事本从第 1 行滚到第 4 行）。
 
 ## 画面清晰度
@@ -255,19 +303,23 @@ EMUI 只是不把悬停交给 WebView 的网页层，`Activity.dispatchGenericMo
 ```
 native/android/              清单、资源、MainActivity.java
 scripts/build-android.ps1    打包：aapt2 → javac → d8 → zipalign → apksigner
-native/dist/PalmConsole.apk  产物（约 25 KB，调试签名）
+native/dist/PalmConsole.apk  产物（约 45 KB，自签名）
 tools/                       便携工具链（JDK 21 + build-tools 34 + android-34 + r8.jar）
 ```
 
-- 壳做五件事：全屏 WebView 打开 `http://<电脑>:8787/?app=1`、隐系统栏、屏幕常亮、返回键先退沉浸再退 App，
+- 壳做五件事：全屏 WebView 打开自动发现到的 `http://<电脑>:8787/?app=1`、隐系统栏、屏幕常亮、返回键先退沉浸再退 App，
   以及把 `ACTION_HOVER_MOVE` 转给页面的 `window.palmHover`（全屏鼠标融合）。
-- 平板 App 的「连接地址」可以保存局域网地址及 Tailscale 的 HTTPS 地址。把当前 Wi-Fi 设为家里网络后，App 会在该网络下优先使用可用的局域网地址，换到其他网络时会切到 Tailscale。Android 需要仅使用 App 时的精确位置权限来读取已保存 Wi-Fi 的名称及网络 ID。两个地址首次使用时分别登录。
+- 平板 App 的局域网地址默认留空走自动发现（UDP 8788 广播），也可以手填或点「自动发现」按钮；「连接地址」还能保存 Tailscale 的 HTTPS 地址。把当前 Wi-Fi 设为家里网络后，App 会在该网络下优先使用可用的局域网地址，换到其他网络时会切到 Tailscale。Android 需要仅使用 App 时的精确位置权限来读取已保存 Wi-Fi 的名称及网络 ID。两个地址首次使用时分别登录。
 - 连不上电脑时也能在弹窗中修改地址。App 回到前台会重新检查连接，并恢复沉浸视图。
 - 构建：先跑一次 `scripts/fetch-android-tools.ps1`（下 JDK 与 SDK 到 `tools/`，约 430 MB），以后只跑
   `scripts/build-android.ps1` 出 APK；装：`adb install -r native\dist\PalmConsole.apk`。
 - 不用 PWA 的原因：局域网是 HTTP，平板 `isSecureContext` 为 false，Service Worker 和「添加到主屏」的独立窗口都不可用，
   华为平板的 GMS 是旁加载的，WebAPK 生成也不可靠。壳 App 能直接跑 HTTP，还能真正隐掉系统栏。
-- APK 用调试自签名证书（首次构建自动生成 keystore），只给自己用，不上商店；部分系统会提示「未知来源」，需手动允许。
+- APK 用自签名证书，只给自己用，不上商店；部分系统会提示「未知来源」，需手动允许。
+- 签名库在 `native/android/palm.keystore`（别名 palm，口令 palmconsole），**故意不进 git**：仓库是公开的，
+  签名私钥泄露后别人就能签一个同签名的包冒充更新。本机另存了一份备份在
+  `%LOCALAPPDATA%\PalmHost\palm.keystore`；换电脑时把这份拷回 `native/android/`，否则新电脑重新生成的
+  证书和已装的 App 不一致，只能卸载重装（数据会丢）。
 
 ## 测试
 
@@ -330,7 +382,7 @@ Node 24.16 不接受目录参数——`node --test test/` 会报 `Cannot find mo
   合成 `pointerType:"mouse"` 拖动 / 滚轮 / 右键的回归结果不变（`move`×7、`down`/`up`、`scroll dy:6`、`click right`）。
   脚本 `verify/tablet-fuse-verify.mjs`、`verify/tablet-fuse-mouse.mjs`。
 - **平板真机（华为 TGR-W10 / Android 12，CSS 视口 1120×608（Chrome）/ 1120×736（沉浸），DPR 2.5，Chrome + CDP 真实触摸）**：
-  在平板 Chrome 里打开 `http://192.168.1.100:8787` 登录成功，顶栏显示「延迟 1ms · 1536×864 · 4.5fps」（这是帧率改造前的档位；现在同一条链路是 1920×1080、22fps 以上）。
+  在平板 Chrome 里打开 `http://<电脑局域网 IP>:8787`（`scripts\doctor.ps1` 会打印当前该填的地址）登录成功，顶栏显示「延迟 1ms · 1536×864 · 4.5fps」（这是帧率改造前的档位；现在同一条链路是 1920×1080、22fps 以上）。
   单指拖画面发出连续 `move`（x 0.6643→0.7、y 0.4623→0.4941），Windows 光标同步从 (921,350) 移到 (1074,426)，
   与 1536×864 的换算一致；局域网页面再拖一次，14 条 `move` 让光标落到 (918,506)。
   双指轻点 → `click right`；双指上滑 → `scroll dy:1`；切直点后点 0.35/0.45 → 同批 `move`+`click left`，光标 (538,389)；
@@ -374,7 +426,7 @@ Node 24.16 不接受目录参数——`node --test test/` 会报 `Cannot find mo
 
 | 现象 | 先看这里 |
 |---|---|
-| 平板打不开页面 | 后端是否在跑（`/healthz`）；防火墙有没有 8787 入站规则；平板和电脑是否同一网段（跨网段会报 `ERR_ADDRESS_UNREACHABLE`，让平板连同一个 Wi-Fi） |
+| 平板打不开页面 | 后端是否在跑（`/healthz`）；防火墙有没有 TCP 8787 和 UDP 8788 入站规则；平板和电脑是否同一网段（跨网段会报 `ERR_ADDRESS_UNREACHABLE`，让平板连同一个 Wi-Fi） |
 | 登录页底部显示「服务未启动」 | `node server/server.js` 没起来，或者端口被占 |
 | 能登录、画面全黑 | 助手是否截到的是锁屏/登录界面；看 `%LOCALAPPDATA%\PalmHost\palmhost.log` |
 | 顶栏「离线」 | 助手进程崩了；后端会在 3 秒后重启它，连续 5 次失败才标离线，日志里有原因 |
@@ -387,8 +439,10 @@ Node 24.16 不接受目录参数——`node --test test/` 会报 `Cannot find mo
 | 画面还是不够清楚 | 「更多 → 画面」切「超清」，再看顶栏括号里的实际抓图尺寸是不是 1920×1080；自动档被降过会在几秒后回升 |
 | 画面突然停住、帧率数字不动 | 电脑可能锁屏了：Windows 安全桌面下助手抓不到画面（日志里是 `Win32Exception (6)`，`ERROR_INVALID_HANDLE`），平板会停在最后一帧并每 500ms 重试；解锁电脑后应自动恢复 |
 | 连着平板电脑还是自动锁了 | 先看 `powercfg /requests` 里有没有 PalmHost 的 `DISPLAY`/`SYSTEM` 条目、`/health` 的 `awake` 是否为 `true`；为空说明已空闲超过 2 分钟。手动 `Win+L`、组策略、动态锁、屏保这些不归助手管 |
-| 壳 App 提示「连不上电脑」 | 弹框里先确认地址（`http://电脑IP:8787`）；再查平板和电脑是否同一 Wi-Fi |
+| 壳 App 提示「连不上电脑」 | 弹框里点「自动发现」重新找一次；仍不行就手填 `scripts\doctor.ps1` 打印的地址；再查平板和电脑是否同一 Wi-Fi |
 | App 里返回键没反应 | 第一次按是退沉浸；再按一次才退到后台。想直接退出可长按 Home 划掉 |
+| 换了网段后壳 App 一直「连不上电脑」 | 旧版 App 存的是旧 IP；先用平板浏览器打开 doctor 第 4 节的地址，再装新版 App（会自动发现），或直接用浏览器 / PWA |
+| 平板点「下载安装包」没反应 | 旧版壳 App 的 WebView 没有下载监听；用平板浏览器打开 `http://<电脑IP>:8787/update.apk` 下载安装 |
 | `node --test test/` 报错 | 用 `node --test`（Node 24 不接受目录参数） |
 
 ## 已知取舍与限制

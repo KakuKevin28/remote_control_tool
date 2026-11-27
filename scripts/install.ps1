@@ -6,7 +6,9 @@ param(
   [switch]$SkipBuild,
   [switch]$SkipPower,
   [switch]$NoStart,
-  [string[]]$RemoteAddress = @('LocalSubnet')
+  # 家 Wi-Fi 常被 Windows 判为「公用网络」，只放行 Private 会导致平板连不上；因此规则固定 -Profile Any。
+  # LocalSubnet 覆盖局域网（含公用网络下的同网段），100.64.0.0/10 覆盖 Tailscale 的 CGNAT 段。
+  [string[]]$RemoteAddress = @('LocalSubnet', '100.64.0.0/10')
 )
 
 $ErrorActionPreference = 'Stop'
@@ -105,8 +107,14 @@ Write-Host ('计划任务已就绪: ' + $taskName)
 
 Write-Step '4/6 防火墙规则'
 Get-NetFirewallRule -DisplayName $firewallName -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
-New-NetFirewallRule -DisplayName $firewallName -Direction Inbound -Action Allow -Protocol TCP -LocalPort $port -Profile Private -RemoteAddress $RemoteAddress -Description '掌上控制台（仅专用网络）' | Out-Null
-Write-Host ('已放行 TCP ' + $port + '，仅专用网络')
+New-NetFirewallRule -DisplayName $firewallName -Direction Inbound -Action Allow -Protocol TCP -LocalPort $port -Profile Any -RemoteAddress $RemoteAddress -Description '掌上控制台（局域网 + Tailscale，所有网络类型）' | Out-Null
+Write-Host ('已放行 TCP ' + $port + '，来源: ' + ($RemoteAddress -join ', ') + '，适用所有网络类型')
+# 自动发现走 UDP 广播（serverdiscovery.js 里端口固定 8788）：平板广播探测，电脑回包报地址，
+# 这样电脑换了 IP 平板也不用改设置。不放行这条，平板就找不到电脑。
+$discoveryName = 'Palm Console 8788'
+Get-NetFirewallRule -DisplayName $discoveryName -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+New-NetFirewallRule -DisplayName $discoveryName -Direction Inbound -Action Allow -Protocol UDP -LocalPort 8788 -Profile Any -RemoteAddress $RemoteAddress -Description '掌上控制台自动发现（UDP 广播）' | Out-Null
+Write-Host '已放行 UDP 8788，平板可自动发现电脑地址'
 
 Write-Step '5/6 电源策略（交流电不睡眠、合盖不休眠）'
 if ($SkipPower) {
